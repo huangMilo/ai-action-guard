@@ -388,7 +388,13 @@ class Guard:
         exec_error = None
         try:
             if executor is not None:
-                executor(action)
+                raw = executor(action)
+                # MCP 风格返回值必须参与判定：P1 删除链路实盘发现，执行器把
+                # server 的 isError 结果原样返回时，审计一律记 ok，真实失败被
+                # 抹平（删除其实没成功、备份也没落）。这里统一转成执行失败。
+                if isinstance(raw, dict) and raw.get("isError"):
+                    detail = raw.get("content") or raw.get("error") or ""
+                    raise RuntimeError(f"外部工具返回 isError: {str(detail)[:200]}")
         except Exception as exc:  # noqa: BLE001
             exec_error = exc
 
@@ -459,8 +465,11 @@ class Guard:
         if self.backup is None:
             return out
         if action.type == ActionType.FILE_DELETE:
+            # delete_strategy 由接入层声明（MCP 删除工具即 copy_backup）：
+            # 默认 move 由 Guard 自己完成删除；copy_backup 只留副本、真删交给执行器。
+            copy_only = (action.metadata or {}).get("delete_strategy") == "copy_backup"
             for p in action.paths:
-                b = self.backup.recycle(p)
+                b = self.backup.recycle(p, copy_only=copy_only)
                 if b:
                     out.append(b)
             return out

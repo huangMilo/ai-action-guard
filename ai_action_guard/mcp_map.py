@@ -244,17 +244,23 @@ def action_for(
         command = raw if isinstance(raw, str) else str(raw)
 
     atype, probe_state = _resolve_type(tool_name, spec, paths, exists)
+    metadata = {
+        "mcp_tool": tool_name,
+        "mcp_semantics": spec.semantics.value,
+        "exists_probe": probe_state,
+    }
+    if atype is ActionType.FILE_DELETE:
+        # 真实删除工具自己会删目标。若本地仍按默认 move 语义"先移走再执行"，
+        # 执行器必然拿到不存在的路径、返回 isError，等于删除工具一次也没跑通
+        # （P1 删除链路实盘发现）。故 MCP 删除工具一律只留本地副本，真删归执行器。
+        metadata["delete_strategy"] = "copy_backup"
     return Action(
         type=atype,
         paths=paths,
         command=command,
         target=f"mcp:{tool_name}" if spec.semantics is not ToolSemantics.SHELL else "",
         agent=agent,
-        metadata={
-            "mcp_tool": tool_name,
-            "mcp_semantics": spec.semantics.value,
-            "exists_probe": probe_state,
-        },
+        metadata=metadata,
     )
 
 

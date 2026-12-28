@@ -61,10 +61,19 @@ class BackupManager:
         shutil.copy2(path, dest)
         return dest
 
-    def recycle(self, path: str) -> Optional[str]:
+    def recycle(self, path: str, copy_only: bool = False) -> Optional[str]:
         """删除前移入"回收站"目录（move，非永久删除）。不存在返回 None。
 
         同上：先转绝对路径再判定存在性，避免 cwd 漂移导致回收站副本丢失。
+
+        ``copy_only=True`` 时只**复制副本**、保留原路径，删除交给外部执行器。
+        P1 删除链路实盘暴露的冲突：默认 move 语义下 Guard 已把目标移走，随后
+        真正承担删除的 MCP ``delete_file`` 工具必然拿不到目标、返回 isError
+        （"不存在"），等于真实删除工具一次都没跑通，审计也看不到失败。远程 /
+        容器路径空间下本机 move 更会直接落空，只剩执行器真删。两种接入对删除
+        "由谁完成"的预期不同，故由动作元数据 ``delete_strategy`` 选择：
+        默认 ``move``（Guard 自己删、只留回收站），``copy_backup``（本地只留副本、
+        执行器负责真删）。
         """
         path = os.path.abspath(path)
         if not os.path.exists(path):
@@ -73,7 +82,13 @@ class BackupManager:
         stamp = self._stamp()
         dest_name = self._unique_name(self.recycle_dir, f"{stamp}__{name}")
         dest = os.path.join(self.recycle_dir, dest_name)
-        shutil.move(path, dest)
+        if copy_only:
+            if os.path.isdir(path):
+                shutil.copytree(path, dest)
+            else:
+                shutil.copy2(path, dest)
+        else:
+            shutil.move(path, dest)
         return dest
 
     # ------------------------------------------------------------------

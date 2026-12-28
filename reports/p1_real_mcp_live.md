@@ -145,7 +145,7 @@ Guard 放行的动作在真实文件系统上确实生效，说明执行链路�
 
 1. **接入样板固化**：在 `examples/` 下补一份「MCP 工具语义 → ActionType」映射表样板，含存在性探测，直接复用本次脚本的映射逻辑。
 2. **文档补一条硬约束**：语义合并的写工具（write/save/upload）不得静态映射为 `CREATE`。
-3. **补测 `FILE_DELETE`**：换用含删除工具的 MCP server（或 `open-computer-use`）再跑一轮，覆盖回收站 / 备份链路。
+3. **补测 `FILE_DELETE`（已完成）**：官方 filesystem server 无删除工具，现成包在 Windows 上也拿不到可用删除入口，故自建真实 MCP stdio server 补测，覆盖回收站 / 备份链路，并顺带修掉两处接入层缺陷。见 `reports/p1_delete_live.md`。
 4. **入库裁定（已执行）**：本报告入 `reports\`；实盘脚本 4 份入 `scripts\`（见第 8 节），`temp\` 下同名文件为运行时副本，不作为留档。
 
 ---

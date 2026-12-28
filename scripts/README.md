@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 33099818a1c1624fb34e067184b99914_294396bd02d711f2b7a2525400f8a581
+    ReservedCode1: CK30KajUARXUdGKP17seM3uzX8cbdhwn7wQHZnqStVfEt0CNLen9p57r0Jsnu80T6UZQK6HC0BnFl9ZMS22fgPghImTbSdoElFs1KiXcm05D1U9WH5tDf5uioUft1oClR65URvQTwoLigmqEf6KaXCc01Ewyd107y/5WVqcCORf0WWDgG4v7Ah+by0s=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 33099818a1c1624fb34e067184b99914_294396bd02d711f2b7a2525400f8a581
+    ReservedCode2: CK30KajUARXUdGKP17seM3uzX8cbdhwn7wQHZnqStVfEt0CNLen9p57r0Jsnu80T6UZQK6HC0BnFl9ZMS22fgPghImTbSdoElFs1KiXcm05D1U9WH5tDf5uioUft1oClR65URvQTwoLigmqEf6KaXCc01Ewyd107y/5WVqcCORf0WWDgG4v7Ah+by0s=
+---
+
 # scripts/ — 真机 / 实盘验证脚本
 
 这里放**需要真实外部进程**才能跑的证据脚本：真实 MCP server、真机后端等。它们不进
@@ -36,6 +47,8 @@ python scripts\p1_mcp_live.py
 | `p1_mcp_live.py` | **主实盘**：12 例工具调用接 Guard，A 组拒中危 / B 组批中危各跑一遍 | `temp\p1_mcp_live.json`、`temp\p1_live_audit_<ts>.jsonl` |
 | `p1_overwrite_probe.py` | 覆盖语义探针：同一 `write_file` 分别映射 `CREATE` 与 `FILE_OVERWRITE` 的判定差异 | `temp\p1_overwrite_probe.json`、`temp\p1_probe_audit_*.jsonl` |
 | `p1_audit_stat.py` | 审计日志统计：UTF-8 合法性、decision/risk/result 分布、阻塞原因 | 仅终端输出 |
+| `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危各跑一遍；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
+| `fs_delete_server_probe.py` | 自建真实 MCP stdio server（5 工具，含 `delete_file` / `delete_path`），供上一条脚本拉起 | 无（被当作子进程） |
 
 ## 预期结果（2026-12-28 实测基线）
 
@@ -58,7 +71,20 @@ python scripts\p1_mcp_live.py
 | `CREATE` | low | allow | 0 | 覆盖被降级放行（缺陷证据） |
 | `FILE_OVERWRITE` | medium | confirm | 1 | 正确接法 |
 
+`p1_delete_live.py`：serverInfo `aiag-fs-delete-server 0.1.0`、协议 `2025-06-18`、5 工具。
+
+| 分组 | 确认弹窗 | 真实发往 server | 说明 |
+|---|---|---|---|
+| A 拒绝高危 | 5 次 | 0 次 | D01/D02/D06/D07/D08 高危 `confirm` 未批准，D03/D04/D05/D09 越界/系统/敏感 `deny` |
+| B 批准高危 | 5 次 | 5 次 | 4 例真删成功且各留 1 份内容正确的回收站副本，D08 删不存在路径落 `fail` |
+
+审计（18 条）：`U+FFFD = 0`，`decision deny 13 / allow 5`，`result blocked 13 / ok 4 / fail 1`。
+
 ## 注意
+
+- **`p1_delete_live.py` 必须用 `action_for()`，不要手写静态映射**：删除语义会被自动打上
+  `delete_strategy="copy_backup"`，Guard 才只留副本、把真删交给外部工具。默认 `move` 语义下
+  真删工具必然拿到已被移走的目标、返回 `isError`（详见 `reports/p1_delete_live.md`）。
 
 - **`p1_mcp_live.py` 里的 `TOOL_ACTION` 是验证用静态表，不是接入层推荐写法。** 真实
   `write_file` 同时承担新建与覆盖，静态映射为 `CREATE` 会绕过中危确认与备份；接入请用
@@ -66,3 +92,4 @@ python scripts\p1_mcp_live.py
 - 所有写入都限制在 `temp\sandbox_p1\` 靶场内，脚本另有一道独立沙盒硬闸：Guard 若误放行
   越界动作，会被硬闸拦下并记 `guard_let_through`，不会真的写到系统目录。
 - `temp\` 已被 `.gitignore` 忽略，产物不入库；需要留档的结论写进 `reports\`。
+*（内容由AI生成，仅供参考）*
