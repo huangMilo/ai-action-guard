@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-action-guard"
+version = "0.1.0"
+description = "Marvis 式安全权限管控层：为开源 computer-use AI agent 提供动作拦截、三级风险定级、路径保护、通配符穿透防护、确认门禁、审计、回滚备份与熔断。"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ai-action-guard" }]
+keywords = ["computer-use", "agent", "security", "guard", "permission", "mcp", "ui-tars"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Security",
+]
+# 仅依赖标准库：无任何第三方运行时依赖
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["ai_action_guard*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 安装（无运行时第三方依赖，dev 只装 pytest）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: 离线回归
+        # basetemp 用 runner.temp 下的唯一目录：Windows 上复用同一 basetemp
+        # 会因残留 ACL / 句柄报 PermissionError（本地已踩过）
+        run: python -m pytest -q -p no:cacheprovider --basetemp="${{ runner.temp }}/pt_ci"

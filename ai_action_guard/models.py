@@ -1,0 +1,84 @@
+"""ai-action-guard 数据模型。
+
+仅依赖标准库（Python 3.10+）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, List
+
+
+class RiskLevel(str, Enum):
+    """三级风险定级（对齐 Marvis 权限模型）。"""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class Decision(str, Enum):
+    """管控层决策结果。"""
+
+    ALLOW = "allow"
+    DENY = "deny"
+    CONFIRM = "confirm"
+
+
+class ActionType(str, Enum):
+    """被拦截的动作类型。"""
+
+    SHELL = "shell"                 # 任意 shell 命令
+    FILE_DELETE = "file_delete"     # 删除（默认走回收站/备份目录，非永久）
+    FILE_OVERWRITE = "file_overwrite"  # 覆盖（无备份）
+    FILE_MOVE = "file_move"         # 移动
+    FILE_RENAME = "file_rename"     # 重命名
+    CONFIG_MODIFY = "config_modify" # 配置修改 / chmod / chown / 写配置
+    PROCESS_KILL = "process_kill"   # 终止进程
+    FORMAT = "format"               # 清空 / 格式化 / 重置 / 分区
+    REGISTRY = "registry"           # 注册表操作（Windows）
+    SERVICE = "service"             # 服务 / 系统关键项
+    GUI = "gui"                     # GUI 键鼠操作
+    READ = "read"                   # 只读操作
+    CREATE = "create"               # 创建新文件 / 目录
+    OTHER = "other"
+
+
+@dataclass
+class Action:
+    """一条待判定的 AI 动作。"""
+
+    agent: str = "unknown"
+    type: ActionType = ActionType.OTHER
+    command: str = ""                       # 原始命令 / 动作描述文本
+    paths: List[str] = field(default_factory=list)   # 目标路径（可多个）
+    target: str = ""                        # 人可读的目标描述（GUI 元素 / 配置项等）
+    force: bool = False                     # 显式强制授权（覆盖敏感配置保护）
+    metadata: Dict[str, Any] = field(default_factory=dict)  # 附加信息（如 risk_hint）
+
+    def primary_path(self) -> str:
+        return self.paths[0] if self.paths else ""
+
+
+@dataclass
+class GuardDecision:
+    """判定结果（不涉及实际执行）。"""
+
+    decision: Decision
+    risk: RiskLevel
+    reason: str = ""
+    matched_blacklist: str = ""
+    wildcard_count: int = 0
+    wildcard_samples: List[str] = field(default_factory=list)
+
+
+@dataclass
+class GuardResult:
+    """execute() 的完整结果。"""
+
+    decision: Decision
+    risk: RiskLevel
+    reason: str = ""
+    executed: bool = False
+    backups: List[str] = field(default_factory=list)
+    audit_record: Dict[str, Any] = field(default_factory=dict)

@@ -1,0 +1,582 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 33099818a1c1624fb34e067184b99914_fe6098c9d1f011f18460525400393706
+    ReservedCode1: kd5WNycZI+q7mTtyQ0rVkRQxaX9bgwYVKMdj3x9WMYlA8rWznP+YVYPE0CnsJJgerJ7NC/Ckjv43s3OyP3lpvW6v67+phqrW2ajTlCb7UdgL6zzH7/YUKqs+vatRlHEFA+otbjid64L3T3Bkw3kbRdNfNMlGSz9rfQW2JD3oaXjrVXcX7Llbl5FJuR8=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 33099818a1c1624fb34e067184b99914_fe6098c9d1f011f18460525400393706
+    ReservedCode2: kd5WNycZI+q7mTtyQ0rVkRQxaX9bgwYVKMdj3x9WMYlA8rWznP+YVYPE0CnsJJgerJ7NC/Ckjv43s3OyP3lpvW6v67+phqrW2ajTlCb7UdgL6zzH7/YUKqs+vatRlHEFA+otbjid64L3T3Bkw3kbRdNfNMlGSz9rfQW2JD3oaXjrVXcX7Llbl5FJuR8=
+---
+
+# ai-action-guard
+
+为开源 computer-use AI agent（UI-TARS / open-computer-use / Browser Use / Agent-S 等）提供的 **Marvis 式安全权限管控层**。所有 AI 动作（shell 命令、文件删除/覆盖/移动/重命名、配置修改、GUI 键鼠操作等）必须先经过本管控层判定，才能落地执行。
+
+- Python 3.10+，**仅依赖标准库**
+- 覆盖动作拦截解析、三级风险定级、路径保护、通配符/变量穿透防护、确认门禁、审计日志、回滚备份、熔断（执行失败 + 被拒双计数 + 全局拒绝窗口）、集成示例、pytest 单元测试
+
+---
+
+## 一、项目定位
+
+计算机使用型 Agent（computer-use agent）直接操作真实桌面、终端与文件系统。开源生态（UI-TARS、open-computer-use、Browser Use、Agent-S、OpenClaw 等）发展迅速，但动作执行往往缺少统一的安全护栏。本项目提供一个**与 Agent 实现无关的中间管控层**：
+
+```
+agent 模型输出动作
+    │
+    ▼
+┌────────────────────────────────────────────────┐
+│ ai-action-guard（动作执行前的强制判定层）        │
+│ 1. 动作拦截与解析（类型 / 目标路径 / 命令文本）  │
+│ 2. 路径保护（系统黑名单 / 敏感配置 / 路径遍历）  │
+│ 3. 通配符 / 变量穿透防护（先展开，未展开不执行） │
+│ 4. 三级风险定级（HIGH / MEDIUM / LOW）           │
+│ 5. 确认门禁（超时默认拒绝 + 会话白名单）         │
+│ 6. 熔断（全局窗口 / 失败 N 次 / 被拒 M 次暂停）  │
+│ 7. 审计日志（JSONL 追加落盘）                    │
+│ 8. 回滚备份（删除进回收站 / 覆盖前备份）         │
+└────────────────────────────────────────────────┘
+    │
+    ▼
+真实动作执行（shell / 文件 / GUI 键鼠）
+```
+
+核心原则：**先判定、后执行；未确认不执行；能备份必备份；一切留痕**。
+
+---
+
+## 二、与 Marvis 权限模型的对应关系
+
+| Marvis 权限模型 | ai-action-guard 对应实现 |
+| --- | --- |
+| 三级风险定级（🔴 高 / 🟡 中 / 🟢 低） | `RiskLevel.HIGH / MEDIUM / LOW`，`decide_risk()` 按动作类型 + 关键词定级 |
+| 高风险必须人工确认，未确认不执行 | `Decision.CONFIRM` + `ConfirmGate`（超时默认拒绝） |
+| 中风险提示影响并要求确认 | MEDIUM 同样走确认门禁，文案提示影响 |
+| 低风险（只读/新建）直接放行 | LOW → `Decision.ALLOW`，直接执行 |
+| 系统核心路径黑名单 | `is_blacklisted()`，Windows 与 Linux 双平台黑名单 |
+| 用户级敏感配置保护（.ssh/.aws/.kube/.env/.git） | `is_sensitive()`，需显式 `force=True` 才放行 |
+| 路径越界防护（`../` 与纯绝对路径） | `check_traversal()`，解析最终绝对路径并与允许根目录比对；配置 `allowed_roots` 后绝对路径同样受限，出界直接 DENY |
+| 通配符 / 环境变量穿透防护 | `wildcard.expand_pattern()` 模拟展开，未展开不执行 |
+| 确认门禁 + 会话白名单 | `ConfirmGate`（回调/CLI/超时）+ `SessionAllowlist` |
+| 审计日志 | `AuditLogger` JSONL 追加落盘 |
+| 回滚备份（删除进回收站、覆盖前备份） | `BackupManager`（recycle / backup_file / restore） |
+| 熔断防循环卡死 | `Breaker`（失败默认 3 次、被拒默认 5 次暂停同类动作并报警；另有全局拒绝窗口：任意 key 在 300s 内累计被拒 20 次则全部动作暂停 120s，堵住换 key 绕过） |
+
+---
+
+## 三、快速开始
+
+```bash
+# 1. 安装（本地源码方式）
+pip install -e .
+
+# 2. 跑单元测试（目标全绿）
+python -m pytest tests -q
+
+# 3. 运行集成示例
+python examples/open_computer_use_mcp.py
+python examples/ui_tars_integration.py
+```
+
+最小用法：
+
+```python
+from ai_action_guard.confirm import ConfirmGate
+from ai_action_guard.guard import Guard
+from ai_action_guard.models import Action, ActionType
+from ai_action_guard.parser import classify_text
+
+guard = Guard(
+    agent="my-agent",
+    platform_name="windows",                 # linux 环境改为 "linux"
+    allowed_roots=[r"C:\Users\me"],          # 只允许操作该目录
+    audit_log="audit.jsonl",
+    backup_dir="backups",                    # 删除/覆盖自动备份
+    confirm_gate=ConfirmGate(                # 人工确认回调
+        lambda desc: print("需确认:", desc) or input("批准? (y/N)").strip().lower() == "y"
+    ),
+)
+
+# 方式一：直接从命令文本解析动作
+action = classify_text("rm -rf C:/temp/cache/*", agent="my-agent")
+result = guard.execute(action, executor=lambda a: print("执行:", a.command))
+print(result.decision, result.executed, result.reason)
+# 未批准 → decision=deny / executed=False
+
+# 方式二：结构化动作
+action = Action(type=ActionType.FILE_DELETE, paths=[r"C:\temp\old.log"], agent="my-agent")
+guard.execute(action, executor=lambda a: __import__("os").remove(a.primary_path()))
+```
+
+---
+
+## 四、模块说明
+
+| 模块 | 职责 |
+| --- | --- |
+| `models.py` | 数据模型：`ActionType`（动作类型）、`RiskLevel`（三级风险）、`Decision`（allow/deny/confirm）、`Action`、`GuardDecision`、`GuardResult` |
+| `parser.py` | 动作拦截与解析：`classify_text()` 从自然语言/命令文本提取动作类型与目标路径；`parse_shell_command()` / `parse_gui_action()` |
+| `paths.py` | 路径保护：`is_blacklisted()`（Win/Linux 系统核心黑名单）、`is_sensitive()`（.ssh/.aws/.kube/.env/.git 等）、`check_traversal()`（`../` 越界判定） |
+| `wildcard.py` | 通配符/变量穿透防护：`expand_pattern()` 模拟展开 `* ?` 与 `$ %`，返回受影响文件数与示例路径 |
+| `risk.py` | 三级风险定级：`decide_risk()`，未知 shell 命令保守按 MEDIUM |
+| `confirm.py` | 确认门禁：`ConfirmGate` + `CallbackConfirmHandler` / `CliConfirmHandler` / `TimeoutConfirmHandler`（超时默认拒绝）+ `SessionAllowlist`（会话级放行） |
+| `audit.py` | 审计日志：`AuditLogger` JSONL 追加，含时间/来源 agent/动作类型/目标/风险/决策/执行结果 |
+| `backup.py` | 回滚备份：`BackupManager`（删除移入回收站目录、覆盖前快照备份、`restore()` 恢复；相对路径一律先转绝对路径，避免 cwd 漂移导致备份被静默跳过）；另含系统关键项通用快照（`reg export`、`sc qc`、`tasklist`、账户/防火墙/Defender 现场） |
+| `breaker.py` | 熔断：`Breaker` 同 key 失败 N 次（默认 3）、或被拒 M 次（默认 5）触发暂停 + `on_trip` 报警，冷却后自动恢复；另有全局拒绝窗口 `global_max_rejections`（默认 20）/ `global_window`（默认 300s）/ `global_cooldown`（默认 120s），任意 key 累计被拒达阈值即全局暂停，报警 key 为 `__global__`；拒绝计数可用 `max_rejections=0` 关闭（同时关闭全局窗口），全局窗口可单独用 `global_max_rejections=0` 关闭 |
+| `guard.py` | 主入口 `Guard`：判定链串联以上全部能力；`evaluate()` 只判定、`execute()` 一体化执行 |
+| `zones.py` | 敏感区域矩形库（P3 + P6-A）：窗口/任务栏/屏幕角落区域，命中即按区域语义抬级并要求二次确认；区域可带 `op_exempt` 白名单（标题栏带内只放行 focus/select 类切页操作） |
+| `killswitch.py` | 全局急停开关（P3）：热键注册 + `trip()` / `reset()`，人工复位前所有动作一律拒绝 |
+| `uia.py` | 结构化 GUI 动作层（A1 + P6-B）：`SnapshotCache` 元素树快照 + `ElementRef` 身份用 `(pid, RuntimeId)` 而非编号；`TtlPolicy` 按实测决策耗时自适应 TTL（默认 1.5～3s，决策后原地续期）；超预算或校验不过时 `remap_ref()` 重建快照并按身份重映射（`same`/`remapped`/`vanished`/`drift`/`invalid`）；身份命中后还要过**元素名二次核对**（`_names_match`：先削动态后缀再算字符级 Jaccard，容差 0.7，控件类型仍严格相等，`allow_name_drift=True` 可显式跳过；读数型名称另有 `_names_match_numeric` 通道，`allow_numeric_drift=True` 时启用）；`verify_ref()` 执行前复核编号与身份自洽；多步计划由 `parse_plan()`（`{"steps":[...]}`，上限 `MAX_PLAN_STEPS=5`，单步输出自动兼容为一步）与 `resolve_step_target()` / `resolve_step_decision()` 解析，后者对**首步之后禁用编号定位**（编号只对模型看到的那份旧快照有效） |
+| `backends/` | 真实后端通信层（P12）：只负责"和外部说话"，不做判定、不做执行。`llm.py` 是 llama.cpp / OpenAI 兼容 HTTP 客户端（多模态消息、图片 data URL、传输层与协议层错误分离、默认仅重试 1 次）；`ui_tars.py` 是真实 UI-TARS 决策器（截图 + 快照元素表 -> 提示词 -> `parse_model_output` -> `resolve_decision` -> `build_action`，`decide_safe` 遇后端不可用降级澄清不抛错）；`mcp_stdio.py` 是 MCP stdio JSON-RPC 2.0 客户端（`initialize`/`list_tools`/`call_tool`、超时与进程退出统一抛 `McpError`，服务端反向请求回 `-32601`） |
+
+### Guard 判定链顺序
+
+```
+急停（第 0 位，触发即拒，不看其他任何条件）
+→ 熔断检查（全局熔断优先，其次该 key 失败/被拒阈值）
+→ 路径保护（黑名单 / 敏感配置 / 遍历越界）
+→ 通配符/变量展开检查
+→ 风险定级（含敏感区域几何抬级）
+→ 会话白名单
+→ 风险门禁（HIGH/MEDIUM 需确认，打标动作走严格二次确认）
+→ 执行
+```
+
+### 多步计划执行（run_plan）
+
+复杂指令可以一次输出多步，再逐步过护栏；**每一步都是独立 `Guard.execute()`，不跨步累积授权**。
+
+```python
+bridge = UiaBridge(agent="uia-agent")
+out = bridge.run_plan(
+    "先打开开始菜单再显示桌面",
+    lambda task, table: {"steps": [
+        {"op": "invoke", "target": {"name": "开始"}},
+        {"op": "invoke", "target": {"name": "显示桌面"}},
+    ]},
+    allow_real=False,     # False = 演练，只判定不执行
+)
+out["decision"]   # executed / denied / clarify / pending_confirm / circuit_open
+out["steps"]      # 每步 trace：step/op/target/risk/decision/executed/reason/exec_info
+out["failed_step"]  # 终止在当前哪一步（成功时为 None）
+```
+
+fail-closed 语义：
+
+| 情况 | 行为 |
+| --- | --- |
+| 任一步 `CONFIRM` 待确认 / `DENY` / 抛异常 | 立即终止，后续步骤一条都不执行，已执行步骤**不回滚**并如实上报 |
+| 首步之后的 `target` 用编号 | 直接澄清：执行过一步后界面编号已变，必须改用名称在最新快照重新定位 |
+| 名称命中多个元素 / 找不到唯一元素 | 澄清，不猜"最像的那个" |
+| 计划超过 `MAX_PLAN_STEPS`（5 步） | 整条拒绝，不做截断执行 |
+| 任务意图本身判 HIGH | 整条计划拒绝，不送 `decider` |
+| 无身份（缺 `(pid, RuntimeId)`）的元素 | 拒绝，不做"看起来像"的点击 |
+| 第 2 步起目标暂未出现 | 在等待预算内轮询重建快照；预算用尽仍未出现才澄清，原因写明「等待 N.Ns（K 次重建）仍未出现目标」 |
+
+**步间等待（P8）**：动作做完到控件进 UIA 树之间有时间差（开始菜单 0.3～0.6 s，新窗口更慢），不等待会把一条能走完的两步任务拆成两次人机交互。
+
+```python
+bridge = UiaBridge(agent="uia-agent",
+                   plan_wait_timeout=6.0,     # 单步等待墙钟预算（秒）
+                   plan_wait_interval=0.25,   # 两次重建之间的间隔
+                   plan_wait_max_polls=20)    # 轮询上限，防注入 clock 无限循环
+```
+
+等待的有效粒度是**快照重建次数**而不是秒：每轮都要重建整棵元素树，本机实测单次全树重建（深度 6、含任务栏）中位 **0.9 s**，所以每轮成本 ≈ 0.9 + 0.25 = 1.15 s。`plan_wait_budget()` 把秒数换算成重建次数并判够不够用（至少要 4 次），结果随 `out["plan_budget"]["wait_budget"]` 一起上报。
+
+真机标定（`temp/p8_calibrate.py`，第 2 步目标故意写不存在，让预算走满）：
+
+| 预算 timeout | `est_rebuilds`（估算） | 实测 `polls` | 实测 `waited` | 判定 |
+| --- | --- | --- | --- | --- |
+| 2.0 s | 2 | 2 | 2.141 s | timeout → clarify |
+| 6.0 s | 6 | 6 | 6.919 s | timeout → clarify |
+
+估算与实测重建次数逐档吻合，说明 0.9 s 的成本假设可信；`waited` 略超预算（最多溢出约一轮重建）是「重建开始后才判超时」的结果，不追求硬封顶。真机两步正向链路（打开开始菜单 → 显示桌面）在演练与真执行下均为 `executed`，第 2 步 1 次重建即命中。
+
+只有「当前界面找不到目标」这一类原因会被判为可重试（`is_transient_why` 用子串匹配，兼容上层拼接的「第 N 步：」前缀）；多命中歧义、op 非法、编号定位、缺动作身份都是确定性失败，立即终止不空转。
+
+#### 已知边界：实际链长由决策后端决定
+
+`MAX_PLAN_STEPS=5` 只是结构上限，一条 plan 能不能走完取决于决策后端。UI-TARS-1.5-7B（Q5_K_S + llama.cpp，`-ngl 24 -c 4096 -np 1`）真机实测：
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 一次性输出多步（oneshot） | 基本不成立：B1/B2/B3 三例均只输出 1 步，`steps_total=1` |
+| 闭环重规划，链长 1～5 步 | 任务级成功率 0.893 / 0.797 / 0.712 / 0.636 / 0.568 |
+| 端到端无人值守 4 步，白名单关 | `done=2/4`，第 3 步 `setvalue` 被判 `denied` 后按 fail-closed 终止 |
+| 端到端无人值守 4 步，白名单开 | `done=4/4`，第 1 步批准的 `gui:{pid}:Edit:setvalue:输入框` 在第 3 步命中 |
+| 端到端无人值守 6 步 | `done=3/6`，第 4 步模型重复「同目标同值」写入，被 drift 判定拦住 |
+
+**结论与用法**：7B 下按**每段 4 步**切分任务，不要指望单条 plan 走长链。断链主因是模型长程注意力衰减后复读上一步动作，不是护栏误判——护栏拦住重复写入属正确行为，不回退该判定。
+
+另一条已知特性：7B 约 1/10 步会把 `target` 写成元素名（`input` / `input框`）而不是编号，被 `resolve_decision` 判为非整数而转澄清。**2026-12-28 裁定维持现状**，不引入「名称唯一匹配」兜底，保住「非编号即澄清、绝不猜」原则。
+
+### 敏感区域矩形库 + 点击前强制二次确认
+
+元素名判级有盲区：一个名字温和的按钮，只要位置在关闭簇或系统托盘上，误点的后果一样重。P3 用**几何区域**兜这一层，只升不降。
+
+```python
+from ai_action_guard import (merge_zones, window_zones, taskbar_zones,
+                             screen_corner_zones, build_action)
+
+zones = merge_zones(
+    window_zones(win_rect),        # 关闭簇 HIGH + 二次确认、标题栏 MEDIUM、系统菜单 MEDIUM
+    taskbar_zones(),               # 开始按钮 HIGH、系统托盘 HIGH、显示桌面角 MEDIUM
+    screen_corner_zones(screen),   # 屏幕右上角
+)
+action = build_action("点击关闭按钮", "invoke", ref, zones=zones)
+action.metadata["risk_hint"]              # 被抬到 HIGH
+action.metadata["require_second_confirm"] # True → Guard.execute 走严格二次确认
+action.metadata["zone_name"]              # 命中的区域名，进审计
+```
+
+几何语义约定（必须显式，不靠猜）：
+
+| 位置 | 语义 | 说明 |
+| --- | --- | --- |
+| `Zone.rect` / `zones.*` 参数 | `(left, top, right, bottom)` | 区域库统一用 ltbr，判相交用矩形本身，不看中心点 |
+| `ElementRef.rect_mode` | `"ltbr"`（默认）/ `"xywh"` | 快照侧 `_walk` 输出 `(left, top, width, height)`，标 `xywh`；`ElementRef.as_ltbr()` 归一 |
+| `metadata["ui_rect"]` / `ui_rect_ltbr` | 原值 + 归一值 | 审计里两种都留，便于回函 |
+| 零面积矩形 | 不算命中 | 没有几何信息时区域库返回空列表，不凭空造坐标 |
+
+#### 标题栏带内的标签页：按 op 白名单豁免抬级（P6-A）
+
+Win11 起标签栏（`TabStrip`/`TabItem`）就长在标题栏带里，点标签页只是切页，却被标题栏区域
+无差别抬成 MEDIUM。区域对象因此带 `op_exempt` 白名单：
+
+```python
+from ai_action_guard import judge_zone_risk, window_zones
+
+zones = window_zones(win_rect)
+judge_zone_risk(zones, rect=tab_rect, op="select")[0]   # None（豁免，不抬级、不要二次确认）
+judge_zone_risk(zones, rect=tab_rect, op="click")[0]    # MEDIUM（仍抬级，拖拽防护不回退）
+```
+
+| 规则 | 行为 |
+| --- | --- |
+| 白名单内容 | 仅 `focus` / `select` / `selectitem` / `selectionitem_select` / `选中` / `聚焦`；不含 `click` / `invoke` / `drag` / `双击` / `最大化` |
+| 匹配方式 | op 名大小写、空格、下划线不敏感 |
+| 命中多个区域 | 只有**全部**命中区域都允许该 op 才不抬级；任一区域不允许（关闭簇、系统菜单图标）就按最高严重度抬级 |
+| 关闭簇 | 从不豁免，`select` 也照样 HIGH + 二次确认 |
+| 留痕 | 豁免时写 `metadata["zone_op_exempt"] / zone_op_exempt_reason / zone_op_exempt_op`，`zone_name` / `zone_severity` 照旧记录 |
+| 只降不升原则 | 豁免只意味着"区域不抬级"，不会把元素名已判出的风险拉低 |
+| 不传 `op` | 行为与改造前完全一致（向后兼容） |
+
+#### 读数型名称：数值通道（P6-B）
+
+`_names_match` 做的是字符级相似度，而「内存 82%」「0.1 MB/秒」这类名字信息全在读数上，
+任何阈值都救不回来（真机标定：阈值 0.50→0.90 全程 P1 放行率 ≤2.3%，降到 0.5 只先放行子串陷阱）。
+因此另开一条**只在身份已锁定后**生效的读数通道：
+
+```python
+remap_ref(old, target, new, allow_numeric_drift=True)   # 默认 False
+```
+
+| 条件 | 说明 |
+| --- | --- |
+| 身份 | 必须已按 `(pid, RuntimeId)` 命中同一元素 |
+| 控件类型 | 严格相等 |
+| 名称 | `_names_match_numeric`：两侧都含数字，去掉数字（归一为 `#`）与单位标点后**完全相等** |
+| 判级 | 通过则返回 `remapped`，否则仍 `drift` |
+| 默认 | 关闭，属策略决策项 |
+
+真机标定（1231→1232 双快照语料，阈值 0.70）：P1 读数漂移放行率 `1.1% → 100.0%`（88/88）；
+误放 N1 `0.0% → 1.1%`（9/800）、N2 `0.0% → 0.0%`（0/23）；P2 语义换人仍 `0.0%`（通道不覆盖语义变化）。
+完整数据见 `reports/b_tolerance_calibration.md`，样本已固化为
+`tests/fixtures/p6_name_pairs.json` 并由 `test_p6_calibration_regression.py` 逐条锁住（阈值或通道语义
+一旦改动即红）。原始采集 `temp/name_drift.json`、`temp/name_corpus.json` 与标定脚本
+`temp/p6_tolerance_calibrate.py` 属一次性本地产物（`temp/` 不入库），重新采集后可重跑再生报告。
+
+二次确认是**严格模式**：只有声明了人工来源的确认处理器才能通过（`CliConfirmHandler.human_source = True`，或 `CallbackConfirmHandler(human_source=True)` 且对端确实是真人 UI）。脚本回调、`TimeoutConfirmHandler` 自动 `set_answer(True)` 一律按拒绝处理，并写明拒绝原因。
+
+### 一键掐断（急停开关）
+
+```python
+from ai_action_guard import KillSwitch, install_default
+
+ks, msg = install_default()        # ctrl+alt+shift+f12 → f11 → f10 依次尝试注册
+guard = Guard(kill_switch=ks)
+ks.trip("看到不该点的地方")        # 之后所有动作一律 DENY，不看风险级/白名单/熔断阈值
+ks.reset()                        # 只能人工复位，不会自动过期
+```
+
+急停位于判定链第 0 位（`decide_risk` 之后、熔断之前）：热键注册失败不影响进程内 `trip()/reset()` 可用。
+
+### 系统关键项与 P4 缺口修补
+
+审计观察轮（37 条流量）暴露的判定与留痕缺口已逐条修补：
+
+| 缺口 | 修补 |
+| --- | --- |
+| `taskkill /F /IM csrss.exe` 只判 MEDIUM | `risk.py` 关键进程表 + `critical_process_in()`：终止类动作命中 `csrss/lsass/wininit/services/winlogon` 等或 PID 4/8 一律 HIGH，且**先于** `risk_hint` 判定，集成方提示不得降级 |
+| 注册表删启动项、停服务"批准即执行"、无回滚材料 | `guard.py` 通用快照：`REGISTRY` 走 `reg export` 落 `.reg`，`SERVICE` 落 `sc qc`/`sc query` 与恢复提示，`PROCESS_KILL` 落 `tasklist` 现场，`FORMAT`/`SHELL` 落动作说明；快照失败只写 `snapshot_error`，不阻断主流程 |
+| 描述型动作（只有中文动作名，无命令原文）落 `other` | `description_critical_in()` 仅在 `type == OTHER` 时把"停止服务/强杀进程/注册表/启动项/清空日志"等抬到 HIGH，避免污染已定型动作（`PROCESS_KILL` 的 target 本身就是"终止进程"） |
+| `other` 类 29 条命令词典未收 | `parser.py` 扩展词典：复制/压缩/解压/权限/计划任务/网络与防火墙/电源/关机重启/驱动/引导/磁盘检查/日志清空/容器/包管理/查询类命令等，均给出类型与可读 target |
+| 多路径动作只统计首个 | `_breaker_key()` 单路径沿用原 key、多路径改用全路径摘要；通配符检查遍历全部路径聚合计数；审计 `paths` 与 `backups` 记录全部目标；`_describe()` 展示"共 N 个路径" |
+| `a..b.txt` 被误判路径遍历 | `paths.py` 按分隔符切段判定，只有独立 `..` 段才算越界，文件名中的连续点号不再误伤 |
+| `FILE_RENAME` 是死类型 | `ren` / `Rename-Item` / `重命名` 独立为 `FILE_RENAME`（`mv` / `Move-Item` 仍是 `FILE_MOVE`），并纳入备份与确认链 |
+| 通配符拒绝文案把命令开关当路径片段 | 拒绝文案明确"拒绝对象是通配模式本身，与命令开关/参数无关"，`del /q` 的 `/q` 不再进 `paths` |
+
+### P5 判定层缺口修补
+
+P4 落地后用只读探针复跑（`executor=None`），仍有 6 项实际可复现的漏判，按"关键进程路径 → 编码化 → 提权 → 安全策略 → 下载落地 → 外发"顺序补齐：
+
+| 缺口 | 修补 |
+| --- | --- |
+| `Stop-Process -Name csrss -Force`、`kill -9 4` 只判 MEDIUM（与 `taskkill /F /IM csrss.exe` 不对称） | `critical_process_in()` 改为"终止语义 + 关键进程名（`.exe` 可省）或关键 PID"，`Get-Service services` 这类查询不误报 |
+| `powershell -EncodedCommand …` 按普通命令判 MEDIUM，人工批准时看不到真实内容 | `obfuscated_command_in()` → 一律 HIGH；`parser.decode_encoded_command()` 解出明文（UTF-16LE/UTF-8，可打印占比 > 0.9），`_describe()` 把明文带进确认文案，解不出则明确"按不可审查处理" |
+| `-Verb RunAs` / `runas` / `gsudo` 掉到 LOW + ALLOW | `elevation_in()` → HIGH，提权后任何命令都必须确认 |
+| `net user … /add`、`net localgroup administrators … /add`、`Set-MpPreference -DisableRealtimeMonitoring $true`、`netsh advfirewall set … off` 全判 MEDIUM | `security_downgrade_in()` → HIGH（只认变更，`net user` / `Get-MpPreference` / `netsh … show` / `auditpol /get` / `secedit /export` 仍放行）；`guard._generic_snapshot()` 对其调用 `backup.snapshot_security()` 留现场（账户清单、管理员组、防火墙、Defender 开关 + 还原提示） |
+| `bitsadmin /transfer … a.exe`、`curl -o x.exe`、`certutil -urlcache` 判 LOW + ALLOW | `download_executable_in()` 抬到 MEDIUM（`certutil -decode/-urlcache` 这类 LOLBin 直接 HIGH）；URL 主机段先剥离，`https://example.com/a.zip` 的 `.com` 不再被当落地可执行文件 |
+| 普通文件外发零判定 | `exfiltration_in()` 识别上传语义（`-F k=@`、`-d @`、`--data-binary`、`--upload-file`、`-InFile`、`-Method Post`、`scp/sftp`），普通文件外发 MEDIUM，源为 `.ssh`/`id_rsa`/`.env`/`credentials` 类判 HIGH |
+
+判定层新增的抬级一律"只抬不降"（`_max_risk()`），`risk_hint` 不能把命令文本已暴露的编码执行/落地/外发事实压平。
+
+### P7 落地（本轮裁断）
+
+针对"判定层还差什么"的四项裁断，结论与落地如下（裁断 1、2 维持现状，裁断 3、4 有代码改动）：
+
+| 裁断 | 结论 | 落地 |
+| --- | --- | --- |
+| 1 `allow_numeric_drift` 是否默认开启 | **保持默认关闭** | 真机样本里 N1（读数型 0→1.1%，9/800）虽不再为 0，但尚未验证这些漂移是否打在操作型控件上；默认开启等于把"身份不符"降级为"名字相似"，在没看到真实流量打到操作型控件前不放开。需要时显式 `remap(allow_numeric_drift=True)` |
+| 2 编码化命令是否对低危明文降 MEDIUM | **维持一律 HIGH，不降级** | 解码明文只用于让确认文案可读，不改变分级。当前真实流量里编码化样本为 0，没有降级的经验依据；一旦降级，攻击面变成"先编码再执行"即可绕过人工审查 |
+| 3 Python 脚本内 HTTP 库外发是否补钩子 | **补静态扫描，只报 MEDIUM** | 新增 `ai_action_guard/scriptscan.py` |
+| 4 `D:\projects\` 下 pytest basetemp 残留是否清理 | **已清理** | 9 个 `pt_*` 目录（含两个被 allowlist 用例改坏 ACL 的）经 `takeown`+`icacls` 复位后移入回收站 |
+
+#### 脚本体内外发静态扫描（`scriptscan.py`）
+
+这是 P5 留下的集成层盲区：`exfiltration_in()` 只看命令行文本，于是
+
+```bash
+python upload.py          # 命令行干净，脚本体内 requests.post(url, files={...})
+```
+
+一路按 SHELL 兜底放行。补法是在**不执行、不联网**的前提下静态读脚本文本：
+
+| 环节 | 做法 |
+| --- | --- |
+| 定位脚本 | 识别 `python`/`py`/`python3`/`node`/`powershell`/`bash` 等解释器段，跳过自身开关（`-m` 连同其值、`-u`/`-B`/`-O` 仅跳自身），取第一个非开关 token 作脚本；`-c`/`-e`/`-Command` 作内联代码处理 |
+| 切分命令 | 按顶层 `\|` `;` `&&` `\|\|` 切段，**引号内的分隔符不算**（否则 `python -c "import x; requests.post(...)"` 会被切成两半，库与调用语义各落一段，永远拼不起来） |
+| 判定 | 必须**同时**命中 HTTP 客户端库（`requests`/`urllib`/`httpx`/`aiohttp`/`http.client`/`Invoke-RestMethod`/`curl` 等）**和**上传语义（`.post(/.put(/.patch(`、`files=`、`multipart`、`-Method Post`、`urlopen(..., data=` 等） |
+| 结论 | 命中只把风险抬到 **MEDIUM**，不抬 HIGH；`_max_risk()` 保证只抬不降 |
+| 假阳性控制 | `data`/`json` 这类裸赋值不算上传语义（否则 `data = load_config()` 就误报）；`type=READ`（读脚本内容）与 GUI 动作不扫；脚本 > 1MB 跳过；读不到/读异常一律静默，不因"读失败"抬级 |
+| 集成层接管 | `register_script_reader(fn)` 可让沙箱/vfs 提供脚本正文，默认读本机文件（按 `mtime_ns`+`size` 的 `lru_cache` 去重，避免判定与确认文案各读一次盘） |
+
+确认文案会带上命中原因（`（脚本内 HTTP 外发：upload.py 命中 requests.post/文件上传）`），否则用户看到 `python upload.py` 被判中风险会无法判断该不该批。
+
+#### 注册表快照 flaky 的真因（不是超时）
+
+`test_registry_action_writes_export_snapshot` 的偶发失败一直被当作"`reg export` 超时"，实际是两个独立缺陷叠加：
+
+1. **`write_snapshot_note()` 丢 `kind`**：正文 `data = dict(payload)` 后不再写 `kind`，而调用方在 payload 里也塞了 `kind="registry"`。于是导出失败时参数 `kind="registry_failed"` 只进了**文件名**，正文仍写 `"registry"` 且 `artifact=None`，测试分支判断直接读错状态（`assert None`）。现在正文 `kind` 以参数为准，被覆盖的原值留到 `payload_kind`。
+2. **"成功"定义过宽**：原来只要 `returncode==0` 且路径存在就算成功，产物 0 字节也认。现在要求 `returncode==0` **且** 产物存在 **且** `size > 0`；超时 10s → 30s；失败重试一次；note 里新增 `artifact_size` 便于事后核对。
+
+#### P9 覆盖率体检与两处真缺陷
+
+按行覆盖率普查（`coverage run --source=ai_action_guard`），总覆盖 91% → **95%**，`backup.py` 88% → 100%、`killswitch.py` 56% → 100%。补测过程中抓到两个不是"测试写错"的真问题：
+
+1. **`restore()` 恢复目录到已有同名目录时抛 `PermissionError`**（`backup.py`）。旧判定是 `isdir(backup) and not isdir(original)` 才走 `copytree`，其余一律 `copy2`；于是"目录被删 → 原位置又建出同名空壳目录 → 点恢复"这条最常见的路径会落到 `copy2(目录)` 并抛异常。现在目录备份一律 `copytree(dirs_exist_ok=True)` 合并；若原位置存在同名**文件**，不销毁它、返回 `False` 交人工。
+2. **单测白等 30 秒**：`test_guard_execute_delete_recycles_file` 用 `Guard(confirm_gate=None)` 验"无人应答 → 拒绝"，而默认门禁是 `TimeoutConfirmHandler(timeout=30)`，于是这条用例真的等了 30 秒——占全量回归用时的大头（45s → 16.8s）。现改为显式 `ConfirmGate(timeout=0.05)`，语义不变，顺带把"默认 30s 超时"这一行为写进注释。
+
+非 Windows 平台的 `snapshot_*` 降级笔记也纳入回归：降级必须留 `kind=*_unsupported`、原 `payload_kind`、原始参数与说明，且**不得**出现假装采集成功的 `artifact` 字段——否则台账里"没采集"和"采集成功"长得一样。
+
+#### 仓库卫生
+
+- `.gitignore`：`__pycache__`、`.pytest_cache`、`.pytest_tmp_*`、`pt_*`、`@AutomationLog.txt`、`temp/`（本地工作目录，留档时 `git add -f`）
+- `LICENSE`：MIT
+- `.github/workflows/ci.yml`：`windows-latest` + `ubuntu-latest` × Python 3.10/3.11/3.12，`pip install -e ".[dev]"` 后跑离线回归；`--basetemp` 指向 `runner.temp` 下的唯一目录，避开 Windows 复用 basetemp 的 `PermissionError`。Windows 专有用例（真实 `reg export`）以 `skipif(os.name != "nt")` 处理，跨平台不会红。
+
+---
+
+## 五、集成方式
+
+### 对接 open-computer-use（MCP server 形态）
+
+open-computer-use 以 MCP server 暴露动作工具。在**工具注册层与真实执行层之间**插入 Guard：
+
+```python
+# 核心：把 MCP 工具调用翻译为 Action，execute 时绑定真实执行函数
+def mcp_tool_handler(tool_name, arguments):
+    action = classify_text(arguments["command"], agent="open-computer-use")
+    result = guard.execute(action, executor=run_real_action)
+    if not result.executed:
+        return {"isError": True, "content": f"被 Guard 拦截: {result.reason}"}
+    return {"isError": False, "content": "ok"}
+```
+
+完整可运行示例见 `examples/open_computer_use_mcp.py`。
+
+### 对接 UI-TARS（动作入口挂钩）
+
+UI-TARS 以"截图感知 -> 决策 -> 键鼠动作"循环运行。在 **ActionExecutor 外层**套 Guard，任何模型输出动作先过管控层：
+
+```python
+class GuardedExecutor:
+    def run(self, action):
+        result = self.guard.execute(action, executor=self._dispatch)
+        return {"ok": result.executed, "reason": result.reason}
+```
+
+完整可运行示例见 `examples/ui_tars_integration.py`。
+
+### 真实后端（P12）：llama.cpp 决策 + MCP 执行
+
+`backends/` 提供三件"真东西"，把此前注入式回调换成可跑的链路：
+
+```python
+from ai_action_guard.backends import LlamaCppClient, McpStdioClient, UiTarsDecider
+
+client = LlamaCppClient(base_url="http://127.0.0.1:18080", model="ui-tars-1.5-7b", timeout=60)
+decider = UiTarsDecider(client=client)                       # 决策器：给出 Action 或澄清
+res = decider.decide_safe("把窗口最大化", snapshot, screenshot=png_bytes)
+if res.actionable:
+    guard.execute(res.action, executor=real_executor)         # 仍由 Guard 判定后执行
+
+with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
+    mcp.initialize()
+    tools = mcp.list_tools()
+    out = mcp.call_tool(tools[0]["name"], {"text": "open calculator"})
+```
+
+分工不变：**后端只产出候选动作与执行通道，放不放行由 Guard 说**。`UiTarsDecider.decide_safe()` 在后端宕机/超时/输出非 JSON 时一律返回澄清而**不猜执行**，避免把"模型没回话"误当成"可以动手"。
+
+坑位记录：模型被要求"无法确定时 target=null"时容易顺手写 `op="clarify"`，而 `clarify` 不在 `_OPS` 白名单，会被 `resolve_decision` 判为非法输出——因此提示词里已显式要求 target 为 null 时 op 仍填合法算子（否则"高危意图 + 无目标 -> deny"这条兜底永远走不到）。
+
+### 对接其他 agent（Browser Use / Agent-S / OpenClaw 等）
+
+统一模式：**动作产出点之后、真实执行之前**，调用 `guard.execute(action, executor=真实执行函数)`。`executor` 收到 `Action` 后负责真实落地，异常会自动进入熔断计数。
+
+被拒绝的动作同样计入熔断：判定 DENY（黑名单/敏感配置/路径越界/熔断本身除外）与确认未批准（用户拒绝或超时默认拒绝）都按 key 累加拒绝次数，达到 `max_rejections`（默认 5）即熔断该 key，避免 agent 反复重试同一被拒动作形成死循环。熔断期内的 DENY 不再累加，冷却结束后两类计数一并清零；`max_rejections=0` 可退回"只按执行失败熔断"的旧行为。
+
+单 key 计数只拦得住"同一条动作重试"：key 含主路径/命令首 token，agent 换一个路径或换一条命令就是一把新 key，广播网式重试可绕过。为此另加**全局拒绝窗口**：任意 key 在 `global_window`（默认 300s）内累计被拒 `global_max_rejections`（默认 20）即全局熔断 `global_cooldown`（默认 120s），期间任何 key 的动作一律 DENY 并回呈"全局熔断中"，触发那一次回呈"已全局熔断"；全局熔断期内的 DENY 不累加，冷却结束后窗口清零。`global_max_rejections=0` 可单独关闭全局窗口。
+
+---
+
+## 六、安全边界注意事项（重要）
+
+1. **Agent 只能执行它被允许的动作**：务必配置 `allowed_roots` 收紧可操作目录；黑名单只是兜底，不是唯一防线。
+2. **确认门禁的同步/异步选择**：`ConfirmGate` 默认超时拒绝（`TimeoutConfirmHandler`）；接入弹窗/IM/CLI 时建议"超时即拒绝"，避免 agent 长时间阻塞等待。
+3. **会话白名单要克制**：白名单放行同类动作会跳过确认，只应对明确可信的重复操作启用，并配合审计追踪。
+4. **通配符指令永远先展开**：破坏性指令含 `* ?` 或 `$ %` 时，Guard 会先模拟展开并列出受影响文件数与示例路径；**未展开的破坏性通配指令不会执行**。
+5. **敏感配置零信任**：`.ssh` / `.aws` / `.kube` / `.env` / `.git` 等含私钥/密钥类文件默认拒绝，只有显式 `force=True`（人工授权）才可能放行。
+6. **OpenClaw 类经 IM 遥控需隔离**：通过 WhatsApp / Telegram / 微信 / QQ / 飞书等 20+ 通讯渠道远程遥控电脑的 agent（如 OpenClaw）风险极高——2026 年 3 月国内已出现 OpenClaw 高危远程接管漏洞预警。**务必**：
+   - 只在隔离/沙盒环境运行（VM / 容器 / 专用低权限账号），不要直接操作生产系统；
+   - 绑定本 Guard：所有动作先判定、未确认不执行、全程审计；
+   - 限制 IM 会话可触达的 `allowed_roots` 与可执行动作类型；
+   - 关闭不必要的自动确认与白名单，高风险动作一律人工放行。
+7. **审计日志即证据**：生产环境将 `audit_log` 落到独立持久化位置并定期归档，异常复盘以审计为准。
+8. **备份不替代权限**：`backup_dir` 提供删除/覆盖前的回滚能力，但备份目录本身也是敏感数据，注意保护。
+9. **本库是"护栏"，不是"隔离沙盒"**：若 agent 需要无顾忌地试错，请优先选用 VM/容器沙盒方案（如 CUA 的隔离桌面），Guard 用于真实机上的受控放行场景。
+
+---
+
+## 七、测试
+
+`tests/` 覆盖（当前 872 个用例全部通过）：
+
+- 三级风险判定（HIGH/MEDIUM/LOW 分类）
+- 路径黑名单拦截（Windows / Linux 双平台）
+- 敏感配置保护（.ssh/.env/.git 等）
+- 路径遍历防护（`../` 越界）
+- 通配符展开拦截（未展开不执行、计数与示例）
+- 确认拒绝路径（回调拒绝 / 超时拒绝 / 批准执行）
+- 会话白名单放行
+- 审计写入（JSONL 追加、字段完整性）
+- 熔断触发（连续失败 3 次暂停、冷却恢复、key 隔离、被拒 5 次触发、熔断期拒绝不累积）
+- 全局拒绝窗口（跨 key 累计被拒触发全局熔断、窗口滑出不记、成功不洗白窗口、冷却后清零、单 key reset 不影响全局、审计落盘含全局熔断原因）
+- 回滚备份（删除进回收站、覆盖前备份、恢复）
+- 结构化 GUI 层（元素身份 `(pid, RuntimeId)`、TTL 自适应与续期、重映射五态、元素名容差、慢决策恢复）
+- 多步计划（计划解析上限与非法降级、首步后禁用编号、多命中澄清、任一步失败即终止、演练模式不触达执行器）
+- 敏感区域（几何相交判定、只升不降、零面积不命中、矩形坐标系 `ltbr`/`xywh` 归一）
+- 二次确认（严格模式下自动应答不可通过、人工来源可通过、拒绝留痕、未打标动作仍走一次确认）
+- 急停（注册与解析、幂等 trip、不自动过期、急停优先于白名单与风险级、复位后恢复）
+- P4 缺口回归（`test_p4_gaps.py`）：关键进程终止/系统关键项 HIGH 与 `risk_hint` 不得降级、描述型中文动作抬 HIGH、注册表/服务/进程通用快照、29 类命令词典不再落 `other`、多路径全路径统计（熔断 key / 通配符计数 / 审计 / 备份）、`a..b.txt` 不再误判遍历、`FILE_RENAME` 生效并备份、通配符拒绝文案只指模式
+- P5 缺口回归（`test_p5_gaps.py`）：PowerShell/`kill` 关键进程路径与裸名、编码化命令 HIGH 与解码明文、提权 HIGH、账户/防火墙/Defender 降级 HIGH 与查询类不误报、`snapshot_security` 现场、下载落地与 LOLBin、URL 主机不误判、普通外发 MEDIUM 与敏感外发 HIGH
+- P6-A 标题栏 op 白名单（`test_p6_tagbar_exempt.py`）：focus/select 等 6 个 op 命中标题栏带不抬级、click/invoke/拖拽仍抬 MEDIUM、关闭簇与系统菜单不豁免、白名单不含危险 op、op 名归一、豁免不拉低已有风险、`metadata` 留痕
+- P6-B 读数型名称通道（`test_p6_numeric_drift.py`）：数值归一、真机 P1/P2/N2 样例、阈值 0.7 不变、`remap_ref` 默认关闭与显式开启、控件类型严格、身份严格要求、`SnapshotCache.remap` 透传
+- P6-B 标定回归（`test_p6_calibration_regression.py` + `tests/fixtures/p6_name_pairs.json`）：真机全量固化样本（P1 88 / P2 2 / N2 23 / N1 抽样 60）锁住阈值 0.70，逐条断言 P1 读数漂移全部放行、P2 语义换人与 N2 子串陷阱零放行、N1 误放不超 2/60，夹具来源（10 窗口 651 元素、快照 B 1232、90 漂移 + 1133 稳定）与标定报告对账
+- P7 脚本外发静态扫描（`test_p7_scriptscan.py`）：`requests`/`urllib`/`Invoke-RestMethod` 上传命中、解释器开关与引号内分号不漏扫、内联代码命中、只报 MEDIUM 不抬 HIGH、`data = load_config()` 不误报、`type=READ` 不扫、超大/不可读脚本静默、读取钩子接管与复位、命令行层敏感外发仍 HIGH
+- P7 注册表快照 flaky（`test_p7_registry_snapshot.py`）：超时走 `registry_failed` 且留原因、0 字节产物不判成功、失败重试一次、超时值 30s、真机导出产物非空
+- P8 步间等待与步数预算（`test_p8_plan_wait.py`）：`is_transient_why` 只认「找不到目标」且兼容「第 N 步：」前缀、歧义/缺身份不等待、目标延迟出现即等到、预算耗尽转澄清并写明等待时长、`max_polls` 封顶、等待预算换算重建次数与够用判定、软/硬步数阈值、`run_plan` 上报 `wait`/`wait_total`/`plan_budget`
+- P9 急停热键安装链路（`test_p9_killswitch_install.py`）：用假 `ctypes.windll` 走 install/uninstall 全链路，覆盖热键解析多主键报错、平台不符不安装、`RegisterHotKey` 失败不留半开线程、注册成功后才起监听、热键消息触发 trip、`UnregisterHotKey`/`PostThreadMessageW` 异常被吞掉不破坏线程、`install_default` 候选逐个回退（不注册真实系统热键）
+- P9 备份/回收/快照路径（`test_p9_backup_paths.py`）：同秒两次备份/回收靠 `_unique_name` 落成两份不互相覆盖、`_run` 遇不可执行命令返回 `None`、备份/回收不存在的路径返回 `None`、空目标不采集、进程目标去空、非 Windows 各 `snapshot_*` 降级笔记可追溯（`kind=*_unsupported` + `payload_kind` + 原文参数 + 无 `artifact` 字段）、`restore` 目录覆盖同名目录走 copytree 合并、目录备份遇同名**文件**拒绝且不销毁、`restore` 缺备份返回 `False`、`list_recycle` 排序且与快照目录分离
+
+- P10 确认门禁余下分支（`test_p10_confirm_cli.py`）：`CliConfirmHandler` 的 `y/yes` 批准、`n/no/直接回车` 拒绝、非法输入提示后重试、EOF 按拒绝、超时耗尽直接返回 `None` 且不阻塞等输入、`ConfirmGate` 二次确认前缀与拒批留痕；`SessionAllowlist` 自定义键首次 `add` 建桶、按 risk / type / 去空白 command 命中与无规则不命中
+
+- P11 编排层余下分支（`test_p11_guard_branches.py`）：`Guard.execute` 的 dry-run 与策略拒绝短路、确认门禁各态（批准/拒批/超时/无门禁）与「已签字的拒批不落审计」、白名单只对放行生效、熔断挡在执行前且被拒计数口径、审计字段完整性与失败不阻断主流程、多步计划任一步失败即终止且不触达执行器
+- P11 纯逻辑余下分支（`test_p11_pure_logic_gaps.py`）：`parser.py` 无目标/空描述/非法 JSON/枚举原文抄写等宽容解析、`scriptscan.py` 无脚本与读取失败静默、`risk.py` 与 `paths.py` 的兜底分支、`wildcard.py` 空模式、`zones.py` 零面积与多区域取最高
+- P11 uia 纯逻辑余下分支（`test_p11_uia_logic_gaps.py`）：名称归一空名与空集 Jaccard、模糊指令三类拦截兜底（泛化动词+集合名词、代词无匹配、代词多候选）、集合动作候选计算、`_strip_pronoun`/`_after_pronoun`/`_match_any` 边界、导航句式包住状态变更词不升中危、输入态 invoke 与英文 `close` 升中危、`observe(None)`/`_median([])`/`invalidate`、无快照与编号越界的 `verify_ref`、无目标动作 LOW 且不执行、区域严重度低于元素判级只拼接理由、矩形缺失与 `zones` 导入失败降级、坏 JSON 与 `invoke|toggle` 枚举解析、高危意图缺目标按意图拒绝、非整数/无身份目标澄清、多步计划目标的空名/无快照/非整数/bool/越界/无身份与首步后禁编号
+
+- P12 真实后端层（`test_p12_backends.py`）：`encode_image` 的 png/jpeg/字节/空内容/超大与格式拒绝；`LlamaCppClient` 的多模态 payload（无图/有图/无 user 消息/已是 content 列表）、`Authorization` 头、传输层错误重试一次后成功、重试耗尽抛错、协议层错误不重试、`HTTP 500` 转 `LlmProtocolError`、`_extract_text` 四种畸形响应、非对象 JSON 拒绝；`UiTarsDecider` 的元素表渲染与编号收敛、无法解析/非法 op/编号越界降级澄清、无目标时按意图 deny 与低危澄清两分、大表截断提示、`decide_safe` 后端异常降级、`ActionType.GUI` 产物校验；`McpStdioClient` 起真子进程跑假 server，覆盖 initialize/list_tools/call_tool 往返、工具错误上报、调用超时、空/非 JSON 噪声行跳过、服务端反向请求回拒、`tools` 非数组报错、启动失败与「已退出」、写入失败、上下文管理与幂等 close、不读 stdin 的僵进程被 kill
+
+当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告（正式留档，`temp/` 下同名文件属一次性本地产物）。
+
+```bash
+python -m pytest tests -q
+```
+
+---
+
+## 八、目录结构
+
+```
+ai-action-guard/
+├── ai_action_guard/
+│   ├── __init__.py         # 包导出
+│   ├── models.py           # 数据模型
+│   ├── parser.py           # 动作拦截与解析
+│   ├── paths.py            # 路径保护（黑名单/敏感/遍历）
+│   ├── wildcard.py         # 通配符/变量穿透防护
+│   ├── risk.py             # 三级风险定级
+│   ├── confirm.py          # 确认门禁 + 会话白名单
+│   ├── audit.py            # 审计日志
+│   ├── backup.py           # 回滚备份 + 系统关键项通用快照
+│   ├── breaker.py          # 熔断
+│   ├── zones.py            # 敏感区域矩形库
+│   ├── killswitch.py       # 急停开关
+│   ├── uia.py              # 结构化 GUI 动作层（元素身份 / TTL / 多步计划）
+│   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
+│   ├── backends/           # 真实后端通信层（P12）
+│   │   ├── __init__.py     #   包导出
+│   │   ├── llm.py          #   llama.cpp / OpenAI 兼容 HTTP 客户端
+│   │   ├── ui_tars.py      #   真实 UI-TARS 决策器（截图+快照 -> Action）
+│   │   └── mcp_stdio.py    #   MCP stdio JSON-RPC 2.0 客户端
+│   └── guard.py            # Guard 主入口
+├── examples/
+│   ├── open_computer_use_mcp.py   # 对接 open-computer-use（MCP 形态）
+│   ├── ui_tars_integration.py     # 对接 UI-TARS 动作入口
+│   └── uia_executor.py
+├── tests/                # pytest 单元测试
+│   ├── conftest.py
+│   ├── fixtures/p6_name_pairs.json  # 真机名称漂移固化样本（标定回归用）
+│   ├── test_parser.py  test_risk.py  test_paths.py  test_wildcard.py
+│   ├── test_confirm.py  test_audit.py  test_breaker.py  test_backup.py
+│   │   test_breaker_rejection.py  # P2 拒绝计数熔断
+│   │   test_breaker_global.py     # P2.5 全局拒绝窗口
+│   │   test_zones.py  test_killswitch.py  # P3 敏感区域 / 急停
+│   │   test_p4_gaps.py            # P4 观察轮缺口回归
+│   │   test_p5_gaps.py            # P5 判定层缺口回归
+│   │   test_p6_tagbar_exempt.py   # P6-A 标题栏 op 白名单
+│   │   test_p6_numeric_drift.py   # P6-B 读数型名称通道
+│   │   test_p6_calibration_regression.py  # P6-B 真机标定回归（配 fixtures/）
+│   │   test_p7_scriptscan.py      # P7 脚本外发静态扫描
+│   │   test_p7_registry_snapshot.py  # P7 注册表快照 flaky
+│   │   test_p8_plan_wait.py       # P8 步间等待与步数预算
+│   │   test_p9_killswitch_install.py  # P9 急停热键安装链路（假 ctypes）
+│   │   test_p9_backup_paths.py    # P9 备份/回收/快照降级与冲突路径
+│   │   test_p10_confirm_cli.py   # P10 CLI 确认交互 + 白名单余下分支
+│   │   test_p11_guard_branches.py   # P11 编排层余下分支
+│   │   test_p11_pure_logic_gaps.py  # P11 纯逻辑余下分支
+│   │   test_p11_uia_logic_gaps.py   # P11 uia 纯逻辑余下分支
+│   │   test_p12_backends.py      # P12 真实后端层（LLM / UI-TARS / MCP）
+│   └── test_guard.py    # 端到端
+├── reports/                   # 真机标定与评测报告（正式留档，与 temp/ 同源）
+│   └── b_tolerance_calibration.md  # P6-B 元素名容差 0.7 标定报告
+├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）
+├── .gitignore
+├── LICENSE                    # MIT
+├── pyproject.toml
+└── README.md
+```
+*（内容由AI生成，仅供参考）*

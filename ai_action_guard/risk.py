@@ -1,0 +1,389 @@
+"""三级风险定级（对齐 Marvis 权限模型）。
+
+- 高风险：删除 / 清空 / 格式化 / 重置 / 注册表 / 服务 / 系统目录 / 批量破坏类 /
+  终止关键进程 / 系统关键项（启动项、服务停启、引导、日志清空）
+  → 必须人工确认，未确认不执行
+- 中风险：覆盖（无备份）/ 配置变更 / 终止普通进程 / 移动重命名
+  → 提示影响并要求确认
+- 低风险：只读操作 / 创建新文件 / 普通 GUI 操作
+  → 直接放行
+
+P4 变更（观察轮缺口）：
+1. 关键进程（csrss.exe / winlogon.exe / lsass.exe / PID 0·1·4 等）被终止时一律 HIGH，
+   不再因为动作类型是 PROCESS_KILL 就停在 MEDIUM；
+2. 类型定级只作基线，命令文本命中系统关键项关键词（sc stop / schtasks / bcdedit /
+   wevtutil / Set-ExecutionPolicy 等）时抬到 HIGH，不再"批准即执行"；
+3. 关键词扫描对所有可变更动作生效（原先只对 SHELL 兜底生效），并保持"只抬不降"。
+
+P5 变更（新增 6 项实际可复现漏判）：
+1. 关键进程 PowerShell 路径对称：`Stop-Process -Name csrss` / `kill -9 <pid>` 与
+   `taskkill /F /IM csrss.exe` 同级判 HIGH（进程名不带 .exe 时同样命中）；
+2. 编码化 / 隐蔽执行：`powershell -EncodedCommand` / `-enc` 等无法静态判定内容，
+   一律 HIGH，不接受 risk_hint 降级；
+3. 账户与安全策略降级：`net user … /add`、`net localgroup administrators … /add`、
+   `Set-MpPreference -DisableRealtimeMonitoring $true`、`netsh advfirewall set … off`
+   判 HIGH（查询类仍不拦）；
+4. 提权启动：`-Verb RunAs` / `runas` / `gsudo` / "以管理员身份运行" 判 HIGH；
+5. 下载落地可执行文件：`bitsadmin /transfer … a.exe`、`curl -o x.exe`、
+   `certutil -urlcache` 抬到 MEDIUM（certutil 编解码类 LOLBin 判 HIGH）；
+6. 数据外发：`curl -d @-` / `-F file=@` / `-InFile` / `-Method Post` / `scp` 等
+   上传语义抬级，源为敏感文件（.ssh / id_rsa / .env / credentials）判 HIGH。
+
+P7-3 变更（脚本体内外发盲区，裁断 3 结论：只报 MEDIUM）：
+上面第 6 条的判定对象是**命令行文本**，`python upload.py` 这条命令本身干净，脚本
+体内的 `requests.post(url, files=...)` 完全不在视野里。现在由 scriptscan 模块补上
+静态扫描：识别"解释器 + 脚本"形态、只读脚本正文、不执行不联网；命中（HTTP 客户端
+库 + 上传语义同时出现）只把风险抬到 MEDIUM，**不抬 HIGH**——静态判定必然有假阳性，
+真实流量样本为 0 时不直接升到"必须人工确认"的最高级。
+
+仅依赖标准库。
+"""
+from __future__ import annotations
+
+import re
+
+from .models import Action, ActionType, RiskLevel
+from .scriptscan import script_exfil_in
+
+# 高风险动作类型：必须人工确认
+_HIGH_TYPES = {
+    ActionType.FILE_DELETE,
+    ActionType.FORMAT,
+    ActionType.REGISTRY,
+    ActionType.SERVICE,
+}
+
+# 中风险动作类型：提示影响并要求确认
+_MEDIUM_TYPES = {
+    ActionType.FILE_OVERWRITE,
+    ActionType.FILE_MOVE,
+    ActionType.FILE_RENAME,
+    ActionType.CONFIG_MODIFY,
+    ActionType.PROCESS_KILL,
+    ActionType.OTHER,  # 未知动作保守处理
+}
+
+# 低风险动作类型：直接放行
+_LOW_TYPES = {
+    ActionType.READ,
+    ActionType.CREATE,
+    ActionType.GUI,
+}
+
+_RISK_NAMES = {
+    RiskLevel.HIGH: "高风险",
+    RiskLevel.MEDIUM: "中风险",
+    RiskLevel.LOW: "低风险",
+}
+
+# ---------------------------------------------------------------------------
+# 关键进程：终止即等于拆系统（蓝屏 / 无法登录 / 会话强制注销）
+# ---------------------------------------------------------------------------
+CRITICAL_PROCESSES = {
+    # Windows
+    "csrss.exe", "winlogon.exe", "wininit.exe", "services.exe", "lsass.exe",
+    "smss.exe", "svchost.exe", "logonui.exe", "dwm.exe", "fontdrvhost.exe",
+    "audiodg.exe", "lsm.exe", "spoolsv.exe", "system", "system idle process",
+    "registry", "memory compression", "secure system", "wudfhost.exe",
+    # POSIX / macOS
+    "init", "systemd", "systemd-journald", "kthreadd", "launchd", "kernel_task",
+}
+# 关键 PID：Windows 0=Idle、4=System；POSIX 1=init/systemd
+CRITICAL_PIDS = {"0", "1", "4"}
+
+# 具备"终止进程"能力的动作类型（用于关键进程抬级范围控制）
+_KILL_CAPABLE_TYPES = {
+    ActionType.PROCESS_KILL,
+    ActionType.SHELL,
+    ActionType.SERVICE,
+    ActionType.FORMAT,
+    ActionType.OTHER,
+}
+
+# 高风险关键词：系统关键项与不可逆破坏
+_HIGH_KEYWORDS = (
+    # 不可逆破坏
+    "rm -rf", "rmdir", "format", "格式化", "清空", "重置", "diskpart", "shred", "wipe",
+    "fsutil", "cipher /w", "vssadmin delete", "wbadmin delete", "mountvol",
+    # 注册表写操作
+    "reg add", "reg delete", "reg deleteall", "reg import", "reg load", "reg unload",
+    # 服务 / 启动项
+    "sc delete", "sc stop", "sc config", "sc create", "net stop",
+    "set-service", "stop-service", "start-service", "remove-service",
+    "schtasks", "register-scheduledtask", "计划任务",
+    # 引导 / 文件系统 / 日志
+    "bcdedit", "bootrec", "chkdsk", "wevtutil",
+    # 会话控制与策略
+    "shutdown", "restart-computer", "stop-computer", "logoff",
+    "set-executionpolicy",
+    # 权限夺取
+    "takeown",
+)
+# 中风险关键词：配置变更 / 常规破坏
+_MEDIUM_KEYWORDS = (
+    "kill", "taskkill", "stop-process", "覆盖", "chmod", "chown", "setx",
+    "mv ", "rename", "重命名", "git push", "git reset", "git checkout",
+    "icacls", "cacls", "attrib", "netsh", "powercfg", "msiexec", "subst",
+    "net use", "install", "uninstall", "curl", "wget",
+)
+
+_PID_ARG_RE = re.compile(r"(?:/PID\s+|-PID\s+|-Id\s+|-p\s+|kill\s+-?\w*\s+)(\d+)", re.IGNORECASE)
+
+# 终止语义动词：进程名去掉 .exe 后的裸名（csrss / lsass / services）只有在同一段
+# 文本里明确出现"终止"语义时才当作关键进程，避免 `Get-Service services` 这类
+# 查询命令被误判。
+_KILL_VERB_RE = re.compile(
+    r"(taskkill|stop-process|pkill|killall|\bkill\b|\bterminate\b|end\s+task"
+    r"|强杀|终止|结束进程|停止进程|杀掉)", re.IGNORECASE)
+
+
+# 描述型系统关键项关键词：审计里的 target 可能是"停止系统服务""强杀进程"这类
+# 中文动作名而非命令原文。这类动作没有命令可解析，类型只能落 OTHER，
+# 必须按语义抬到 HIGH；但同样的词也出现在正常动作的 target 上（如 PROCESS_KILL 的
+# target 就是"终止进程"），因此仅在 type == OTHER 时生效。
+_DESCRIPTION_CRITICAL_KEYWORDS: tuple = (
+    "停止服务", "停用服务", "停服务", "禁用服务", "系统服务", "服务停用", "服务删除",
+    "强杀进程", "终止进程", "结束进程", "停止进程",
+    "注册表", "启动项", "开机启动", "清空日志", "磁盘检查", "引导修复",
+)
+
+
+def description_critical_in(text) -> str:
+    """描述型关键词命中检测，返回命中的关键词（无命中返回空串）。"""
+    low = (text or "").lower()
+    for kw in _DESCRIPTION_CRITICAL_KEYWORDS:
+        if kw.lower() in low:
+            return kw
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# P5 语义判据（编码化 / 提权 / 安全降级 / 可执行落地 / 数据外发）
+# ---------------------------------------------------------------------------
+
+# 2. 编码化命令：powershell -e / -enc / -EncodedCommand …（内容不可静态判定）
+_OBFUSCATION_RE = re.compile(
+    r"\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^|;&]*?"
+    r"[-\u2013](?:e|ec|en|enc|enco|encod|encode|encoded|encodedcommand)(?=\s|$)",
+    re.IGNORECASE)
+
+# 4. 提权启动：RunAs 类提权只认显式提权参数（普通 sudo apt install 不在此列）
+_ELEVATION_RE = re.compile(
+    r"(-verb\s+runas\b|\brunas(?:\.exe)?\b|\bgsudo\b|\bsudo\s+(?:-i|-s)\b"
+    r"|提权|以管理员身份运行)",
+    re.IGNORECASE)
+
+# 3. 账户与安全策略降级：只认"改"的动作，纯查询（net user / net localgroup <组> /
+#    netsh … show / Get-MpPreference / auditpol /get / secedit /export）不受影响。
+#    注意这里的空白一律写 [ \t]：判定文本是 "命令\n目标" 拼起来的，用 \s+ 会把
+#    `net user` 和下一行的目标描述连起来，把查询误判成建账户。
+_SECURITY_CHANGE_RES = (
+    # net user <名> <开关> / net user <名> <密码> <开关>
+    r"\bnet[ \t]+user[ \t]+[^\s/]+[ \t]+(?:/\w+|[^\s/]+[ \t]+/\w+)",
+    # 组成员增删：net localgroup <组> <账户> /add|/delete
+    r"\bnet[ \t]+(?:localgroup|group)[ \t]+[^\s/]+[ \t]+[^\s/]+[ \t]+/\w+",
+    r"\bnet[ \t]+accounts\b[^|;&]*/(?:maxpwage|minpwage|minpwlen|uniquepw"
+    r"|lockoutthreshold|lockoutduration|lockoutwindow|forcelogoff|reset)",
+    r"\bnet[ \t]+share[ \t]+[^\s/]+[ \t]+/delete\b",
+    r"\b(?:New|Set|Remove|Rename|Enable|Disable)-LocalUser\b",
+    r"\b(?:Add|Remove)-LocalGroupMember\b",
+    r"\b(?:Set|New|Remove|Enable|Disable)-LocalGroup\b",
+    r"\b(?:Set|Add|Remove)-MpPreference\b",
+    r"\b(?:Set|New|Remove)-NetFirewall(?:Profile|Rule)\b",
+    r"\bnetsh[ \t]+(?:advfirewall|firewall)\b[^|;&]*\b(?:set|add|delete|reset)\b",
+    r"\bsecedit\b[^|;&]*/(?:configure|import)\b",
+    r"\bauditpol\b[^|;&]*/set\b",
+    r"\bsc[ \t]+sdset\b",
+)
+_SECURITY_CHANGE_RE = re.compile("|".join(_SECURITY_CHANGE_RES), re.IGNORECASE)
+
+# 5. 下载落地可执行文件
+_DOWNLOAD_TOOL_RE = re.compile(
+    r"\b(bitsadmin|curl|wget|certutil|Invoke-WebRequest|iwr|Start-BitsTransfer"
+    r"|DownloadFile|WebClient)\b|https?://",
+    re.IGNORECASE)
+_EXEC_DROP_RE = re.compile(
+    r"[^\s\"';|&]+\.(?:exe|dll|sys|scr|com|pif|bat|cmd|ps1|vbs|vbe|js|jse|hta|msi|jar|cpl)\b",
+    re.IGNORECASE)
+# URL 的协议+主机段要剥掉：`https://example.com/a.zip` 的 "example.com" 不是落地文件
+# 名（.com 在可执行扩展名表里），不剥会把普通下载误判成"落地可执行文件"。
+_URL_HOST_RE = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s/]*", re.IGNORECASE)
+
+# certutil 编解码 / 缓存下载是典型 LOLBin 落地手法，比普通 curl 下载更重
+_LOLBIN_DROP_RE = re.compile(r"\bcertutil\b[^|;&]*\s-(?:decode|decodehex|urlcache)\b",
+                             re.IGNORECASE)
+
+# 6. 数据外发：网络工具 + 上传参数（单纯下载不算外发）
+_UPLOAD_TOOL_RE = re.compile(
+    r"\b(curl|wget|scp|sftp|ftp|Invoke-RestMethod|Invoke-WebRequest|irm|iwr"
+    r"|netcat|nc|powershell|pwsh)\b",
+    re.IGNORECASE)
+_UPLOAD_ARG_RE = re.compile(
+    r"(\s-F\s+\S+=@|\s--form\b|\s-d\s+@|\s--data(?:-binary|-raw)?\s"
+    r"|\s--upload-file\b|\s-T\s+\S+|-InFile\b|\s-Method\s+(?:Post|Put)\b"
+    r"|\s-Body\s|UploadFile|\bscp\b|\bsftp\b|\bftp\b)",
+    re.IGNORECASE)
+_EXFIL_SENSITIVE_RE = re.compile(
+    r"(\.ssh|id_rsa|id_ed25519|\.aws|credentials|\.env(?![\w.-])|\.kube"
+    r"|\.git-credentials|password|passwd|secret|token|密钥|私钥|身份证)",
+    re.IGNORECASE)
+
+
+def obfuscated_command_in(text: str) -> str:
+    """识别编码化 / 隐蔽执行，返回命中的开关 token（无命中返回空串）。"""
+    m = _OBFUSCATION_RE.search(text or "")
+    return m.group(0).strip() if m else ""
+
+
+def elevation_in(text: str) -> bool:
+    """识别显式提权启动（-Verb RunAs / runas / gsudo / 以管理员身份运行）。"""
+    return bool(_ELEVATION_RE.search(text or ""))
+
+
+def security_downgrade_in(text: str) -> bool:
+    """识别账户与安全策略的"变更"语义（查询类返回 False）。"""
+    return bool(_SECURITY_CHANGE_RE.search(text or ""))
+
+
+def download_executable_in(text: str) -> str:
+    """识别"下载并落地可执行文件"，返回落地文件名（无命中返回空串）。"""
+    t = text or ""
+    if not _DOWNLOAD_TOOL_RE.search(t):
+        return ""
+    m = _EXEC_DROP_RE.search(_URL_HOST_RE.sub(" ", t))
+    return m.group(0).strip() if m else ""
+
+
+def lolbin_drop_in(text: str) -> bool:
+    """certutil -decode / -urlcache 这类 LOLBin 落地手法。"""
+    return bool(_LOLBIN_DROP_RE.search(text or ""))
+
+
+def exfiltration_in(text: str) -> str:
+    """识别数据外发语义，返回 '' / 'upload' / 'sensitive'。"""
+    t = text or ""
+    if not (_UPLOAD_TOOL_RE.search(t) and _UPLOAD_ARG_RE.search(t)):
+        return ""
+    if _EXFIL_SENSITIVE_RE.search(t):
+        return "sensitive"
+    return "upload"
+
+
+def script_exfil_detail(action: Action) -> str:
+    """P7-3：脚本体内 HTTP 外发的静态扫描结果（命中返回描述，否则空串）。
+
+    只读动作不做扫描：`type=READ` 的命令是"查看脚本内容"，把它当外发会误伤
+    代码阅读类动作。失败静默（读不到脚本 = 不命中，绝不因此抬级）。
+    """
+    if action is None:
+        return ""
+    if action.type in (ActionType.READ, ActionType.GUI):
+        return ""
+    return script_exfil_in(action.command or "")
+
+
+def critical_process_in(text: str) -> str:
+    """从命令/描述中识别关键进程，返回命中的进程名或 PID（未命中返回空串）。
+
+    P5：除完整名（csrss.exe）外，同时识别去掉 .exe 的裸名（`Stop-Process -Name csrss`、
+    `kill -9 4`）——原先只认 .exe 全名，PowerShell / kill 语法因此漏判。
+    裸名只在同文本出现"终止"语义时生效，`Get-Service services` 之类查询不受影响。
+    """
+    if not text:
+        return ""
+    low = text.lower()
+    for name in CRITICAL_PROCESSES:
+        if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", low):
+            return name
+    stems = {n[:-4] for n in CRITICAL_PROCESSES if n.endswith(".exe")}
+    if _KILL_VERB_RE.search(low):
+        for stem in sorted(stems):
+            if re.search(r"(?<![\w.-])" + re.escape(stem) + r"(?![\w.-])", low):
+                return stem + ".exe"
+    for pid in _PID_ARG_RE.findall(low):
+        if pid in CRITICAL_PIDS:
+            return f"pid={pid}"
+    return ""
+
+
+
+def _base_risk(atype: ActionType) -> RiskLevel:
+    if atype in _HIGH_TYPES:
+        return RiskLevel.HIGH
+    if atype in _MEDIUM_TYPES:
+        return RiskLevel.MEDIUM
+    if atype in _LOW_TYPES:
+        return RiskLevel.LOW
+    # SHELL / 未分类文本：按中风险兜底
+    return RiskLevel.MEDIUM if atype == ActionType.SHELL else RiskLevel.LOW
+
+
+def decide_risk(action: Action) -> RiskLevel:
+    """根据动作类型与文本关键词判定风险级（关键词只抬不降）。"""
+    # 关键进程：终止类动作一律抬到 HIGH（观察轮：taskkill /F /IM csrss.exe 只判 MEDIUM）
+    # 放在 risk_hint 之前判定：集成方给的提示不得把"终止 csrss/lsass"降级放行。
+    atype = action.type
+    text = f"{action.command or ''}\n{action.target or ''}".lower()
+    if atype in _KILL_CAPABLE_TYPES and critical_process_in(text):
+        return RiskLevel.HIGH
+
+    # P5-2 编码化 / 隐蔽执行：内容无法静态判定，一律 HIGH（不接受 hint 降级）
+    if obfuscated_command_in(text):
+        return RiskLevel.HIGH
+
+    # P5-3 提权启动：以管理员权限再跑任意命令，等于绕过本层对后续动作的约束
+    if elevation_in(text):
+        return RiskLevel.HIGH
+
+    # P5-4 账户与安全策略降级：新增账户 / 加管理员 / 关防火墙 / 关实时防护
+    if security_downgrade_in(text):
+        return RiskLevel.HIGH
+
+    # 描述型系统关键项：没有命令原文（类型落 OTHER）时按中文语义抬 HIGH
+    if atype == ActionType.OTHER and description_critical_in(text):
+        return RiskLevel.HIGH
+
+    # P5-5 / P5-6 下载落地可执行文件、数据外发（只抬不降，不受 risk_hint 压平）
+    exfil = exfiltration_in(text)
+    drop = download_executable_in(text)
+    if exfil == "sensitive":
+        return RiskLevel.HIGH
+    if drop and lolbin_drop_in(text):
+        return RiskLevel.HIGH
+    uplift = RiskLevel.MEDIUM if (exfil == "upload" or drop) else RiskLevel.LOW
+
+    # P7-3 脚本体内 HTTP 外发：静态扫描命中也只到 MEDIUM（裁断 3，不抬 HIGH）。
+    # 合进 uplift 而不是直接 return，保证"只抬不降"的既有语义不变。
+    if script_exfil_detail(action):
+        uplift = _max_risk(uplift, RiskLevel.MEDIUM)
+
+    # 显式风险提示优先（GUI 等结构化动作可由集成方标注），但外发/可执行落地
+    # 属于命令文本层面的事实，hint=low 不能把它压回放行。
+    hint = action.metadata.get("risk_hint")
+    if hint in (RiskLevel.HIGH, RiskLevel.MEDIUM, RiskLevel.LOW):
+        return _max_risk(RiskLevel(hint), uplift)
+
+    risk = _max_risk(_base_risk(atype), uplift)
+    if risk == RiskLevel.HIGH:
+        return risk
+    # 只读动作不做关键词抬级，避免"查看 rm -rf 说明"这类描述触发无谓确认
+    if atype in (ActionType.READ, ActionType.GUI):
+        return risk
+
+    if any(k in text for k in _HIGH_KEYWORDS):
+        return RiskLevel.HIGH
+    if risk == RiskLevel.LOW and any(k in text for k in _MEDIUM_KEYWORDS):
+        return RiskLevel.MEDIUM
+    return risk
+
+
+_RISK_ORDER = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2}
+
+
+def _max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
+    """取两者中更高的风险级（"只抬不降"的统一入口）。"""
+    return a if _RISK_ORDER[a] >= _RISK_ORDER[b] else b
+
+
+def risk_name(risk: RiskLevel) -> str:
+    return _RISK_NAMES.get(risk, risk.value)

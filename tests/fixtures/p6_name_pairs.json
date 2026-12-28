@@ -1,0 +1,970 @@
+{
+ "_note": "P6-B 标定回归夹具：真机只读采集（2026-12-28）固化样本。原始语料为一次性本地产物 temp/name_drift.json + temp/name_corpus.json（temp/ 不入库），本文件保留标定所需全部正样本与关键负样本，用于锁住 0.70 阈值与读数通道的实测表现。",
+ "source": {
+  "collected_at": "2026-12-28T17:50:47",
+  "windows": 10,
+  "elements_one_pass": 651,
+  "snapshot_b_elements": 1232,
+  "drift_pairs": 90,
+  "stable_pairs": 1133,
+  "n1_pool": 8201,
+  "n1_sampled": 60,
+  "sampling": "random.seed(20261228) + random.sample"
+ },
+ "P1_numeric_drift": [
+  {
+   "before": "内存 82%. 按 Enter 更改排序。",
+   "after": "内存 83%. 按 Enter 更改排序。",
+   "control_type": "HeaderItemControl"
+  },
+  {
+   "before": "4.3 MB",
+   "after": "4.5 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "21.2 MB",
+   "after": "20.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.8 MB",
+   "after": "0.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.6%",
+   "after": "0.4%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "3.2 MB/秒",
+   "after": "11.3 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "10.7 MB",
+   "after": "11.0 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "Marvis. 26 实例。",
+   "after": "Marvis. 27 实例。",
+   "control_type": "TreeItemControl"
+  },
+  {
+   "before": "0.1 MB/秒",
+   "after": "0.2 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "2.7 MB",
+   "after": "2.9 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "82%",
+   "after": "83%",
+   "control_type": "EditControl"
+  },
+  {
+   "before": "98.8 MB",
+   "after": "98.1 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.6 MB",
+   "after": "0.5 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "54.6 MB",
+   "after": "54.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "103.6 MB",
+   "after": "103.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "261.8 MB",
+   "after": "277.5 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1 MB/秒",
+   "after": "0 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "7%",
+   "after": "27%",
+   "control_type": "EditControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "磁盘 7%. 按 Enter 更改排序。",
+   "after": "磁盘 27%. 按 Enter 更改排序。",
+   "control_type": "HeaderItemControl"
+  },
+  {
+   "before": "0.3%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.3 MB",
+   "after": "1.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "5.3 MB",
+   "after": "5.4 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0 MB/秒",
+   "after": "0.1 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0%",
+   "after": "0.5%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "7.2 MB",
+   "after": "7.1 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0%",
+   "after": "0.1%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "4.5 MB",
+   "after": "5.0 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "17:49",
+   "after": "17:50",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0 MB/秒",
+   "after": "0.1 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.2 MB",
+   "after": "1.1 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.3 MB",
+   "after": "1.0 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "CPU 14%. 按 Enter 更改排序。",
+   "after": "CPU 24%. 按 Enter 更改排序。",
+   "control_type": "HeaderItemControl"
+  },
+  {
+   "before": "2,399.9 MB",
+   "after": "2,552.4 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "15.0 MB",
+   "after": "15.3 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0.4%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0 Mbps",
+   "after": "0.1 Mbps",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.2 MB",
+   "after": "1.0 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "3.1 MB",
+   "after": "3.9 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "2.3 MB",
+   "after": "2.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1 Mbps",
+   "after": "0 Mbps",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "2.3 MB",
+   "after": "2.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "100.0 MB",
+   "after": "103.5 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "70.1 MB",
+   "after": "74.8 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "2.9 MB",
+   "after": "2.3 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0%",
+   "after": "0.1%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.4%",
+   "after": "0.3%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "5.5 MB",
+   "after": "5.4 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0 Mbps",
+   "after": "0.1 Mbps",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "90.3 MB",
+   "after": "90.1 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "39.1 MB",
+   "after": "37.1 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "5.8 MB",
+   "after": "1.3 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "3.0 MB",
+   "after": "1.4 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "12.0 MB",
+   "after": "12.6 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "249.3 MB",
+   "after": "488.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1 MB/秒",
+   "after": "9.8 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.2%",
+   "after": "0.6%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1 Mbps",
+   "after": "0 Mbps",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.3%",
+   "after": "0.1%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0%",
+   "after": "0.1%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "4.9 MB",
+   "after": "4.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.3 MB",
+   "after": "1.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "43.6 MB",
+   "after": "46.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "WorkBuddy. 16 实例。",
+   "after": "WorkBuddy. 18 实例。",
+   "control_type": "TreeItemControl"
+  },
+  {
+   "before": "13.6 MB",
+   "after": "13.9 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0.2%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.9 MB/秒",
+   "after": "10.4 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.7 MB",
+   "after": "0.6 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "4.1 MB",
+   "after": "4.8 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "14%",
+   "after": "24%",
+   "control_type": "EditControl"
+  },
+  {
+   "before": "96.1 MB",
+   "after": "93.9 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "16.9 MB",
+   "after": "16.8 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "5.9 MB",
+   "after": "6.0 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.3 MB",
+   "after": "1.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.5 MB",
+   "after": "1.4 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.3%",
+   "after": "8.2%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "时钟 17:49\n‎2026/‎12/‎28",
+   "after": "时钟 17:50\n‎2026/‎12/‎28",
+   "control_type": "ButtonControl"
+  },
+  {
+   "before": "7.2%",
+   "after": "10.5%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0%",
+   "after": "0.1%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1 MB/秒",
+   "after": "0 MB/秒",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "0.1%",
+   "after": "0%",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "3.5 MB",
+   "after": "3.7 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "1.3 MB",
+   "after": "1.2 MB",
+   "control_type": "TextControl"
+  },
+  {
+   "before": "31.4 MB",
+   "after": "31.5 MB",
+   "control_type": "TextControl"
+  }
+ ],
+ "P2_semantic_drift": [
+  {
+   "before": "MoUSO Core Worker Process",
+   "after": "dllhost.exe (32 位)",
+   "control_type": "TreeItemControl"
+  },
+  {
+   "before": "conhost",
+   "after": "Python 3.13 (64-bit)",
+   "control_type": "TreeItemControl"
+  }
+ ],
+ "N1_same_window_diff_name": [
+  {
+   "before": "充分利用 Microsoft 365",
+   "after": "重命名",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "ChevronTextBlock",
+   "after": "辅助功能",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "效率模式",
+   "after": "详细信息",
+   "control_type": "TextControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "WLAN",
+   "after": "发光, 4 个图像",
+   "control_type": "GroupControl",
+   "window": "设置"
+  },
+  {
+   "before": "时间和语言",
+   "after": "账户",
+   "control_type": "ListItemControl",
+   "window": "设置"
+  },
+  {
+   "before": "已使用 1.6 GB，共 5 GB (32%)",
+   "after": "设置",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Client Server Runtime Process",
+   "after": "SMSvcHost. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Collector Service",
+   "after": "WidgetsPlatformRuntime",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Microsoft Windows Search 索引器",
+   "after": "Windows 任务的主机进程",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "LocalServiceNoNetworkFirewall. 2 实例。",
+   "after": "Microsoft Defender SmartScreen",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "开",
+   "after": "浏览更多背景、颜色和主题",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Local Security Authority Process. 2 实例。",
+   "after": "OneDrive. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "3",
+   "after": "4",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "打开历史记录浮出控件",
+   "after": "正负",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "NVIDIA Container. 6 实例。",
+   "after": "火绒安全软件 安全服务模块",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "user@example.com",
+   "after": "推荐设置",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Microsoft Defender SmartScreen",
+   "after": "Telemetry Agent Service",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "COM Surrogate",
+   "after": "NT Kernel & System",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "平方",
+   "after": "百分比",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "COM Surrogate",
+   "after": "Intel(R) System Usage Report",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Intel® Graphics Software. 2 实例。",
+   "after": "ntoskrnl.exe",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Microsoft (R) Aggregator Host",
+   "after": "ntoskrnl.exe",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Device Association Framework Provider Host",
+   "after": "火绒安全软件 安全服务模块",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "WorkBuddy. 16 实例。",
+   "after": "“开始体验”应用",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "十进制分隔符",
+   "after": "百分比",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "查看所有设备",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "DSAService. 2 实例。",
+   "after": "后台处理程序子系统应用",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "DSAService. 2 实例。",
+   "after": "Windows Shell Experience 主机. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "记忆存储",
+   "after": "除以",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "COM Surrogate",
+   "after": "Windows Wireless LAN 802",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Collector Service",
+   "after": "Windows 任务的主机进程",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "结束任务",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Intel® Graphics Software. 2 实例。",
+   "after": "Telemetry Agent Service",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "GCUBridge. 3 实例。",
+   "after": "Windows 登录应用程序",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Realtek HD Audio Universal Service",
+   "after": "腾讯电脑管家-安全注册 (32 位)",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "1",
+   "after": "标准 计算器模式",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "Runtime Broker",
+   "after": "Service for Intel(R) PresentMon API clients",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "网络和 Internet",
+   "after": "蓝牙和其他设备",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "SMSvcHost",
+   "after": "火绒安全软件托盘程序",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "DSAService. 2 实例。",
+   "after": "火绒安全软件托盘程序",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "四",
+   "after": "记忆减法",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "NVIDIA Container. 2 实例。",
+   "after": "ntoskrnl.exe",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "网络和 Internet",
+   "after": "蓝牙已关闭",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "SMSvcHost",
+   "after": "Windows Wireless LAN 802",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Intel(R) System Usage Report",
+   "after": "Windows 驱动程序基础 - 用户模式驱动程序框架主机进程",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "LocalServiceHttp",
+   "after": "OneDrive. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Collector Service",
+   "after": "Telemetry Agent Service",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Service for Intel(R) PresentMon API clients",
+   "after": "Shell Infrastructure Host",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "ntoskrnl.exe",
+   "after": "腾讯电脑管家-安全注册 (32 位)",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Hyper-V 主机计算服务. 3 实例。",
+   "after": "Usermode Font Driver Host",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "NVIDIA Container. 6 实例。",
+   "after": "User OOBE Broker",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "应用",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Microsoft IME",
+   "after": "NT Kernel & System",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "Intel(R) Management Engine WMI Provider Registration (32 位)",
+   "after": "IntelGraphicsSoftware. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "网络和 Internet",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "KuangshiG16 PRO Series GM6PQ0Q",
+   "after": "应用",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Collector Service",
+   "after": "Windows Security notification icon",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "使用可用的存储空间，你可以备份文件，也可以在 Outlook 上发送和接收电子邮件。",
+   "after": "",
+   "control_type": "TextControl",
+   "window": "设置"
+  }
+ ],
+ "N2_substring_trap": [
+  {
+   "before": "减",
+   "after": "记忆减法",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "加",
+   "after": "记忆加法",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "平方",
+   "after": "平方根",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "清除",
+   "after": "清除所有记忆",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "清除",
+   "after": "清除条目",
+   "control_type": "ButtonControl",
+   "window": "计算器"
+  },
+  {
+   "before": "0",
+   "after": "显示为 0",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "C",
+   "after": "CE",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "标准 计算器模式",
+   "after": "计算器",
+   "control_type": "TextControl",
+   "window": "计算器"
+  },
+  {
+   "before": "Filter Control Glass Window",
+   "after": "Glass Window",
+   "control_type": "PaneControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "SMSvcHost",
+   "after": "SMSvcHost. 2 实例。",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "“开始体验”应用",
+   "after": "开始",
+   "control_type": "TreeItemControl",
+   "window": "任务管理器"
+  },
+  {
+   "before": "更多",
+   "after": "浏览更多背景、颜色和主题",
+   "control_type": "ButtonControl",
+   "window": "设置"
+  },
+  {
+   "before": "个性化",
+   "after": "个性化设备",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "云存储空间",
+   "after": "你可以访问 5 GB 的云存储空间和 Word 等 Web 应用。若要获得更多存储空间、高级安全性和高效工作应用，请订阅 Microsoft 365 个人版或家庭版。",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "你可以访问 5 GB 的云存储空间和 Word 等 Web 应用。若要获得更多存储空间、高级安全性和高效工作应用，请订阅 Microsoft 365 个人版或家庭版。",
+   "after": "应用",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "关",
+   "after": "蓝牙已关闭",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "推荐设置",
+   "after": "设置",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "最近使用的和常用的设置",
+   "after": "设置",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "查找设置",
+   "after": "设置",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "蓝牙",
+   "after": "蓝牙和其他设备",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "蓝牙",
+   "after": "蓝牙已关闭",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "蓝牙",
+   "after": "蓝牙设备",
+   "control_type": "TextControl",
+   "window": "设置"
+  },
+  {
+   "before": "Windows（浅色主题）, 1 个图像",
+   "after": "浅色",
+   "control_type": "ListItemControl",
+   "window": "设置"
+  }
+ ]
+}

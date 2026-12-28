@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 测试产物：pytest 的 cache 与 basetemp 一律不入库
+.pytest_cache/
+.pytest_tmp_*/
+pt_*/
+**/pt_*/
+
+# 运行时抓到的自动化日志
+@AutomationLog.txt
+
+# 本项目的本地工作目录（报告、临时脚本、烟测产物），需要留档时用 git add -f
+temp/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
