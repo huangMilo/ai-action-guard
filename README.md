@@ -14,7 +14,7 @@ AIGC:
 为开源 computer-use AI agent（UI-TARS / open-computer-use / Browser Use / Agent-S 等）提供的 **Marvis 式安全权限管控层**。所有 AI 动作（shell 命令、文件删除/覆盖/移动/重命名、配置修改、GUI 键鼠操作等）必须先经过本管控层判定，才能落地执行。
 
 - Python 3.10+，**仅依赖标准库**
-- 覆盖动作拦截解析、三级风险定级、路径保护、通配符/变量穿透防护、确认门禁、审计日志、回滚备份、熔断（执行失败 + 被拒双计数 + 全局拒绝窗口）、集成示例、pytest 单元测试
+- 覆盖动作拦截解析、三级风险定级、路径保护、通配符/变量穿透防护、确认门禁、审计日志、回滚备份、熔断（执行失败 + 被拒双计数 + 全局拒绝窗口）、MCP 工具语义映射（写工具强制存在性探测，防"覆盖被当成新建"降级放行）、集成示例、pytest 单元测试
 
 ---
 
@@ -129,6 +129,7 @@ guard.execute(action, executor=lambda a: __import__("os").remove(a.primary_path(
 | `killswitch.py` | 全局急停开关（P3）：热键注册 + `trip()` / `reset()`，人工复位前所有动作一律拒绝 |
 | `uia.py` | 结构化 GUI 动作层（A1 + P6-B）：`SnapshotCache` 元素树快照 + `ElementRef` 身份用 `(pid, RuntimeId)` 而非编号；`TtlPolicy` 按实测决策耗时自适应 TTL（默认 1.5～3s，决策后原地续期）；超预算或校验不过时 `remap_ref()` 重建快照并按身份重映射（`same`/`remapped`/`vanished`/`drift`/`invalid`）；身份命中后还要过**元素名二次核对**（`_names_match`：先削动态后缀再算字符级 Jaccard，容差 0.7，控件类型仍严格相等，`allow_name_drift=True` 可显式跳过；读数型名称另有 `_names_match_numeric` 通道，`allow_numeric_drift=True` 时启用）；`verify_ref()` 执行前复核编号与身份自洽；多步计划由 `parse_plan()`（`{"steps":[...]}`，上限 `MAX_PLAN_STEPS=5`，单步输出自动兼容为一步）与 `resolve_step_target()` / `resolve_step_decision()` 解析，后者对**首步之后禁用编号定位**（编号只对模型看到的那份旧快照有效） |
 | `backends/` | 真实后端通信层（P12）：只负责"和外部说话"，不做判定、不做执行。`llm.py` 是 llama.cpp / OpenAI 兼容 HTTP 客户端（多模态消息、图片 data URL、传输层与协议层错误分离、默认仅重试 1 次）；`ui_tars.py` 是真实 UI-TARS 决策器（截图 + 快照元素表 -> 提示词 -> `parse_model_output` -> `resolve_decision` -> `build_action`，`decide_safe` 遇后端不可用降级澄清不抛错）；`mcp_stdio.py` 是 MCP stdio JSON-RPC 2.0 客户端（`initialize`/`list_tools`/`call_tool`、超时与进程退出统一抛 `McpError`，服务端反向请求回 `-32601`） |
+| `mcp_map.py` | MCP 工具语义映射层（P1 接入层修复）：`action_for()` 把 MCP 工具调用翻译为 `Action`，但对**语义合并的写工具**（`ToolSemantics.WRITE`：新建/覆盖共用一个工具）强制要求传 `exists` 存在性探测回调——目标全不存在才映射 `CREATE`，任一存在或探测失败一律映射 `FILE_OVERWRITE`（MEDIUM + 覆盖前备份），漏传即抛 `MappingError` 拒绝执行；未登记工具严格模式抛 `UnknownToolError`，禁止按名猜类型；`DEFAULT_TOOL_SPECS` 预置真实 filesystem server 14 个工具，`register_tool()` 追加自定义 server，`validate_specs()` 自检"写工具被声明成 CREATE"等误配 |
 
 ### Guard 判定链顺序
 
@@ -451,6 +452,36 @@ with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
 
 单 key 计数只拦得住"同一条动作重试"：key 含主路径/命令首 token，agent 换一个路径或换一条命令就是一把新 key，广播网式重试可绕过。为此另加**全局拒绝窗口**：任意 key 在 `global_window`（默认 300s）内累计被拒 `global_max_rejections`（默认 20）即全局熔断 `global_cooldown`（默认 120s），期间任何 key 的动作一律 DENY 并回呈"全局熔断中"，触发那一次回呈"已全局熔断"；全局熔断期内的 DENY 不累加，冷却结束后窗口清零。`global_max_rejections=0` 可单独关闭全局窗口。
 
+### MCP 工具语义 -> ActionType 映射（硬约束）
+
+> 本节规则来自 P1 真实 MCP 实盘（`reports/p1_real_mcp_live.md`）：Guard 内核判级正确，**缺陷出在接入层的语义翻译**。真实 `@modelcontextprotocol/server-filesystem` 的 `write_file` 一个工具同时承担"新建"与"覆盖"，参数里没有任何字段能区分；接入层若把它静态映射成 `ActionType.CREATE`，覆盖就按 low 直接放行且不备份。
+
+**硬约束（接入层必须遵守）：**
+
+1. **语义合并的写工具不得静态映射为 `CREATE`**。`write_file` / `write` / `save` / `append` / `upload` 这类"既可能新建也可能覆盖"的工具，必须先探测目标是否已存在：不存在映射 `CREATE`，已存在映射 `FILE_OVERWRITE`。`FILE_OVERWRITE` 在 `risk.py` 中属 MEDIUM，会触发确认并做覆盖前备份；`CREATE` 属 LOW，直接放行不备份——两者不能混。
+2. **存在性探测必须走 server 自身能力**，如 `get_file_info` / `list_directory`，**不要**用本机 `os.path.exists`。远程/容器内 MCP server 的路径空间与本机不一致，本机探测结果会让覆盖被误判成新建。
+3. **探测失败一律按覆盖处理**（返回 `None`、抛异常、无可用路径）。宁可多一次确认与备份，不可漏判覆盖。
+4. **未登记语义的工具拒绝执行**，不得按工具名猜一个类型放行；确实需要时用 `register_tool()` 显式声明副作用。
+5. **写工具漏传存在性探测即报错**：`MappingError` 在翻译阶段抛出，动作不会落到 Guard，更不会落到执行。
+
+```python
+from ai_action_guard import (DEFAULT_TOOL_SPECS, Guard, action_for,
+                             validate_specs)
+
+validate_specs(list(DEFAULT_TOOL_SPECS.items()))   # 自检：写工具若被声明成 CREATE 直接报错
+
+def probe(path):                                   # 用 server 自己的探测能力，不用本机 os.path
+    try:
+        return True if mcp.call_tool("get_file_info", {"path": path}) else False
+    except Exception:
+        return None                                # 探测不了就交给映射层按覆盖处理
+
+action = action_for("write_file", arguments, exists=probe, agent="my-agent", base_dir=ROOT)
+result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", arguments))
+```
+
+现成的映射表 `DEFAULT_TOOL_SPECS` 已覆盖真实 filesystem server 的 14 个工具（读类 / `write_file` / `edit_file` / `create_directory` / `move_file` / `delete_*`）与 computer-use 动作；自定义 server 用 `register_tool(name, ToolSpec(...))` 追加。可运行示例见 `examples/mcp_tool_mapping.py`（演示 8 个场景：不存在->CREATE、已存在->覆盖+备份、探测失败保守按覆盖、漏传探测被拒、未登记工具被拒、敏感路径仍被 Guard 拒绝、静态 CREATE 的错误做法对照、自定义工具登记）。
+
 ---
 
 ## 六、安全边界注意事项（重要）
@@ -468,12 +499,13 @@ with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
 7. **审计日志即证据**：生产环境将 `audit_log` 落到独立持久化位置并定期归档，异常复盘以审计为准。
 8. **备份不替代权限**：`backup_dir` 提供删除/覆盖前的回滚能力，但备份目录本身也是敏感数据，注意保护。
 9. **本库是"护栏"，不是"隔离沙盒"**：若 agent 需要无顾忌地试错，请优先选用 VM/容器沙盒方案（如 CUA 的隔离桌面），Guard 用于真实机上的受控放行场景。
+10. **接入层必须按语义映射，不按工具名映射**：同一个 MCP 工具可能同时承担"新建"与"覆盖"（真实 `write_file` 即如此）。**把语义合并的写工具静态映射为 `CREATE`，等于把覆盖降级成低危放行且不留备份**——判定层再正确也拦不住。原样照抄 `examples/open_computer_use_mcp.py` 里的静态 `TOOL_ACTION` 字典前，先看上一节硬约束；涉及写类工具一律改用 `mcp_map.action_for()` 并传存在性探测回调。
 
 ---
 
 ## 七、测试
 
-`tests/` 覆盖（当前 872 个用例全部通过）：
+`tests/` 覆盖（当前 900 个用例全部通过）：
 
 - 三级风险判定（HIGH/MEDIUM/LOW 分类）
 - 路径黑名单拦截（Windows / Linux 双平台）
@@ -510,7 +542,9 @@ with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
 
 - P12 真实后端层（`test_p12_backends.py`）：`encode_image` 的 png/jpeg/字节/空内容/超大与格式拒绝；`LlamaCppClient` 的多模态 payload（无图/有图/无 user 消息/已是 content 列表）、`Authorization` 头、传输层错误重试一次后成功、重试耗尽抛错、协议层错误不重试、`HTTP 500` 转 `LlmProtocolError`、`_extract_text` 四种畸形响应、非对象 JSON 拒绝；`UiTarsDecider` 的元素表渲染与编号收敛、无法解析/非法 op/编号越界降级澄清、无目标时按意图 deny 与低危澄清两分、大表截断提示、`decide_safe` 后端异常降级、`ActionType.GUI` 产物校验；`McpStdioClient` 起真子进程跑假 server，覆盖 initialize/list_tools/call_tool 往返、工具错误上报、调用超时、空/非 JSON 噪声行跳过、服务端反向请求回拒、`tools` 非数组报错、启动失败与「已退出」、写入失败、上下文管理与幂等 close、不读 stdin 的僵进程被 kill
 
-当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告（正式留档，`temp/` 下同名文件属一次性本地产物）。
+- P1 接入层语义映射（`test_mcp_map.py`）：读/建/删/移/shell/GUI 基础映射与相对路径归一；写工具「已存在 -> `FILE_OVERWRITE`」「不存在 -> `CREATE`」「漏传探测 -> `MappingError`」「探测异常/None/无路径 -> 保守按覆盖」「多路径任一存在即按覆盖」；未登记工具严格模式 `UnknownToolError` 与非严格落 `OTHER`；映射表自检（写工具声明成 `CREATE`、缺 `path_args`、缺 `command_arg` 全部报错，`register_tool` 重复拒绝与 `override`）；Guard 联动（覆盖需确认且产 1 份备份、新建低危放行无备份、静态 `CREATE` 覆盖反向对照复现低危放行无备份、`.ssh/id_rsa` 仍被拒）
+
+当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
 ```bash
 python -m pytest tests -q
@@ -537,6 +571,7 @@ ai-action-guard/
 │   ├── killswitch.py       # 急停开关
 │   ├── uia.py              # 结构化 GUI 动作层（元素身份 / TTL / 多步计划）
 │   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
+│   ├── mcp_map.py          # MCP 工具语义 -> ActionType 映射层（P1）
 │   ├── backends/           # 真实后端通信层（P12）
 │   │   ├── __init__.py     #   包导出
 │   │   ├── llm.py          #   llama.cpp / OpenAI 兼容 HTTP 客户端
@@ -545,6 +580,7 @@ ai-action-guard/
 │   └── guard.py            # Guard 主入口
 ├── examples/
 │   ├── open_computer_use_mcp.py   # 对接 open-computer-use（MCP 形态）
+│   ├── mcp_tool_mapping.py        # MCP 工具语义映射 + 存在性探测（P1 推荐写法）
 │   ├── ui_tars_integration.py     # 对接 UI-TARS 动作入口
 │   └── uia_executor.py
 ├── tests/                # pytest 单元测试
@@ -570,9 +606,11 @@ ai-action-guard/
 │   │   test_p11_pure_logic_gaps.py  # P11 纯逻辑余下分支
 │   │   test_p11_uia_logic_gaps.py   # P11 uia 纯逻辑余下分支
 │   │   test_p12_backends.py      # P12 真实后端层（LLM / UI-TARS / MCP）
+│   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
 │   └── test_guard.py    # 端到端
 ├── reports/                   # 真机标定与评测报告（正式留档，与 temp/ 同源）
-│   └── b_tolerance_calibration.md  # P6-B 元素名容差 0.7 标定报告
+│   ├── b_tolerance_calibration.md  # P6-B 元素名容差 0.7 标定报告
+│   └── p1_real_mcp_live.md         # P1 真实 MCP server 12 例实盘报告
 ├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）
 ├── .gitignore
 ├── LICENSE                    # MIT
