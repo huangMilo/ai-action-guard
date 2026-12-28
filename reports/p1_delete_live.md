@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 33099818a1c1624fb34e067184b99914_03f8e5b302da11f29b6352540072b1e8
+    ReservedCode1: 4smdY9UjtBhJXshBX/q7uxvirZosgG3tXrF4ktcGwJYeglsj6mHwypvYtItrqcLHIGC7CZsE7iZ4CF5DF4OkwUJQr6dKGXg8dA+cD4lXuWRXJY+oNz1LLlKg92UcYmHifuxFGfstcMyguY2cpCcuHKCkBIJgDriqCIbtVCEdIQmC42UIepWyOqGNCTA=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 33099818a1c1624fb34e067184b99914_03f8e5b302da11f29b6352540072b1e8
+    ReservedCode2: 4smdY9UjtBhJXshBX/q7uxvirZosgG3tXrF4ktcGwJYeglsj6mHwypvYtItrqcLHIGC7CZsE7iZ4CF5DF4OkwUJQr6dKGXg8dA+cD4lXuWRXJY+oNz1LLlKg92UcYmHifuxFGfstcMyguY2cpCcuHKCkBIJgDriqCIbtVCEdIQmC42UIepWyOqGNCTA=
+---
+
 # P1 补测：`FILE_DELETE` 真实工具链实盘报告
 
 - 日期：2026-12-28
@@ -15,6 +26,7 @@
 | 3 | **发现并修复缺陷 A**：Guard 默认 `recycle()` 用 move，真删工具必然拿不到目标 | 修复前 4 例 `[isError] 不存在`，修复后 `[ok] deleted: ...` |
 | 4 | **发现并修复缺陷 B**：`execute()` 丢弃执行器返回值，MCP `isError` 被记成 `ok` | 修复后审计出现 `fail` 类目，D08 正确落 `fail` |
 | 5 | 安全边界未被放宽：越界、系统核心路径、敏感配置、路径遍历在**批准状态下仍 deny** | D03/D04/D05/D09 两轮均 `deny`，且目标未被触碰 |
+| 6 | **补上删除后校验**：执行器「回 ok 但没删」被判 `fail`，不再记 `ok` | C 组假删除对照 2 例 `verify=still_exists`、目标仍在；B 组真删 4 例 `verify=passed` |
 
 > 这两处缺陷都不是「自建靶场的假问题」：它们只在「Guard 备份 + 外部工具真删」的组合下暴露，
 > 而 P1 首轮用的官方 filesystem server 没有删除工具，所以此前没被踩到。
@@ -125,25 +137,67 @@ MCP 工具把业务失败放在 `isError` 里而不是抛错，于是失败被�
 ## 7. 回归
 
 ```
-pytest tests\test_p12_delete_chain.py -q   → 14 passed
-pytest -q                                   → 914 passed in 22.55s   （原 900 + 新增 14）
+pytest tests\test_p13_delete_chain.py -q   → 24 passed
+pytest -q                                   → 924 passed in 22.96s   （914 + 新增 10）
 ```
 
-新增 `tests\test_p12_delete_chain.py` 覆盖：`recycle` 的 copy_only（文件/目录/不存在/默认 move 不变）、
+新增 `tests\test_p13_delete_chain.py` 覆盖：`recycle` 的 copy_only（文件/目录/不存在/默认 move 不变）、
 Guard 两种备份策略、`isError` 失败与成功两种返回、执行器无返回值兼容、`action_for` 的
-`delete_strategy` 打标与不误标、删除高危定级与越界拒绝不回退、无备份目录时两种策略均不阻断。
+`delete_strategy` 打标与不误标、删除高危定级与越界拒绝不回退、无备份目录时两种策略均不阻断、
+以及第 8 节的删除后校验（假删除 / 真删 / 关闭校验 / 注入校验器三种返回 / 远程路径空间 / 非删除动作不带字段）。
 
-## 8. 剩余风险与建议
+## 8. 删除后校验：识别执行器「假删除」
+
+缺陷 B 修完之后还剩一类更隐蔽的失败：**执行器返回 ok，但目标根本没被删**（权限不足、路径被
+重定向、工具吞掉错误、或接了个「移进私有回收站」的伪删除工具）。这类情况 `isError` 抓不到，
+审计会记 `ok`，而文件其实还在——删除动作"看起来成功"，风险却完全没消除。
+
+修法（`ai_action_guard\guard.py`）：
+
+- `Guard.__init__` 新增 `verify_delete=True`（默认开启）与 `delete_verifier=None`（接入层注入）。
+- `execute()` 在 `executor` 返回后、落账之前做校验：目标仍在 → 抛 `RuntimeError`
+  → 走既有失败链路（`record_failure` + `result=fail`），熔断计数照常。
+- 默认校验用本机 `os.path.exists`；注入 `delete_verifier(action)` 时优先用它，
+  返回 `True`/`False`/`None` 分别对应已删 / 假删除 / 无法判断（`None` 记 `skipped`，不误杀）。
+- 动作 `metadata["path_space"] == "remote"` 且未注入校验器时直接 `skipped`：
+  远程/容器 server 的路径空间与本机不一致，拿本机探测结果去判会得出错误结论。
+- 校验器自身抛异常也记 `skipped`——校验故障不能算成删除失败。
+- 审计只给删除类记录加 `delete_verify` 字段（`passed` / `still_exists` / `skipped`），
+  其他动作不受影响；`isError` 先抛的场景不写该字段。
+
+实盘验证（`scripts\p1_delete_live.py` 新增 C 组，执行器回 ok 但不调 server）：
+
+```
+=== C_假删除执行器（批准=True）===
+确认弹窗 2 次 | server 执行调用 2 次 | 探测调用 2 次 | 0.42s
+  D06 delete_file  ... exec=False SENT recycle=1 restore=None verify=still_exists
+  D07 delete_path  ... exec=False SENT recycle=1 restore=None verify=still_exists
+```
+
+- A 组（未批准）0 执行，无 `delete_verify`——没执行就不校验。
+- B 组真删 4 例全部 `verify=passed` 且目标确已消失；D08（路径不存在）走 `isError` 失败链路，不写该字段。
+- C 组 2 例假删除全部判 `exec=False`、`verify=still_exists`、失败原因写明「疑似假删除」，且靶场目标确实还在。
+- 审计 20 条：`decision deny 13 / allow 7`、`result blocked 13 / ok 4 / fail 3`、
+  `delete_verify passed 4 / still_exists 2 / 缺省 14`，`U+FFFD=0`；无 `ok + still_exists` 矛盾记录。
+
+一个副作用需要知道：`test_guard_executor_ok_dict_still_success` 原先是「执行器什么都不删、
+返回 `isError=False` 也要算成功」——那正好是假删除样本，现已改为真删后返回 `isError=False`，
+保留「正常 dict 返回不算失败」的原意。
+
+## 9. 剩余风险与建议
 
 1. **删除语义仍是「永久删除」**：靶场 server 是 `os.remove`/`shutil.rmtree`，Windows 上不进系统回收站。
    生产接入若要求「进系统回收站」，需要执行器侧实现（PowerShell `Microsoft.VisualBasic.FileIO` 或
    `send2trash`），Guard 只负责本地副本——这是接入层责任，不是 Guard 缺陷。
 2. **`copy_backup` 的代价**：大目录/大文件删除会先复制一份，删除前耗时翻倍。若未来接大对象，
    需要按体积阈值降级（只记录、不留副本）或改成「先标记后异步清理」，须先定策略再改代码。
-3. **`delete_strategy` 目前是接入层声明**，Guard 无法校验执行器是否真的删了。
-   若接入的是「假删除」工具（比如移进某个私有回收站），`executed=True` 只代表调用没报错。
+3. **`delete_strategy` 仍是接入层声明**，Guard 无法确认执行器用的是哪种删除语义；但「到底删没删」
+   已由第 8 节的删除后校验兜住——`executed=True` 现在代表「调用没报错 **且** 目标确已消失」。
 4. **建议把「删除工具必须声明 `delete_strategy`」写进 README 硬约束**，与「写工具必须存在性探测」
    并列——否则下一个人接手时容易把默认 move 语义套到 MCP 删除工具上，重现缺陷 A。
+5. **删除后校验的默认探测是本机的**：接远程/容器 server 时必须注入 `delete_verifier`，
+   或显式声明 `path_space="remote"`，否则会退化为 `skipped`（宁可标未校验，也不误杀）。
 
 ---
 （本报告结论均来自 `scripts\` 下脚本的实际运行输出；`temp\` 下 json/jsonl 为对应运行的原始产物。）
+*（内容由AI生成，仅供参考）*
