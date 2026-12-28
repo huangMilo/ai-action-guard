@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .audit import AuditLogger
 from .backup import BackupManager
@@ -152,6 +152,8 @@ class Guard:
         kill_switch=None,
         auto_allow_medium: bool = False,
         max_session_approvals: int = 50,
+        verify_delete: bool = True,
+        delete_verifier: Optional[Callable[[Action], Optional[bool]]] = None,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -169,6 +171,15 @@ class Guard:
         self.auto_allow_medium = bool(auto_allow_medium)
         # 自动登记条目上限：防止长跑会话把白名单堆成第二个"全放行"
         self.max_session_approvals = int(max_session_approvals)
+        # 删除执行后校验：执行器说 ok 不等于目标真没了——接入外部删除工具时，
+        # 工具可能"返回成功但什么都没删"（静默失败、权限不足、路径被重定向）。
+        # 默认开启本机校验：执行后目标仍存在即按执行失败落账（result=fail）。
+        self.verify_delete = bool(verify_delete)
+        # 接入层可注入更可靠的校验器（推荐用 server 自身的 get_file_info /
+        # list_directory，理由同存在性探测：远程/容器 server 的路径空间与本机
+        # 不一致，本机 os.path.exists 判不了）。返回 True=确认已删、
+        # False=仍在（假删除）、None=无法判断（跳过，不误判）。
+        self.delete_verifier = delete_verifier
 
     # ---------- 判定 ----------
 
@@ -386,6 +397,7 @@ class Guard:
 
         # 执行（key 已在入口按原始动作算好，避免二次计算漂移）
         exec_error = None
+        verify_note = None
         try:
             if executor is not None:
                 raw = executor(action)
@@ -395,17 +407,28 @@ class Guard:
                 if isinstance(raw, dict) and raw.get("isError"):
                     detail = raw.get("content") or raw.get("error") or ""
                     raise RuntimeError(f"外部工具返回 isError: {str(detail)[:200]}")
+                # 删除后校验：isError 只覆盖"工具自己报错"，还有一类更隐蔽的
+                # 假成功——工具返回 ok 但目标还在（静默失败 / 权限不足 /
+                # 路径被重定向）。执行完再探一次目标，仍存在即判执行失败。
+                if self.verify_delete and action.type == ActionType.FILE_DELETE and action.paths:
+                    verdict, detail = self._verify_delete(action)
+                    verify_note = verdict
+                    if verdict == "still_exists":
+                        raise RuntimeError(
+                            f"删除校验失败：执行后目标仍存在（疑似假删除）{detail}")
         except Exception as exc:  # noqa: BLE001
             exec_error = exc
 
         if exec_error is None:
             self.breaker.record_success(key)
             result.executed = True
-            self._audit(action, result, status="ok", backups=backups)
+            self._audit(action, result, status="ok", backups=backups,
+                        extras={"delete_verify": verify_note} if verify_note else None)
         else:
             self.breaker.record_failure(key)
             result.reason = f"执行失败: {exec_error}"
-            self._audit(action, result, status="fail", backups=backups)
+            self._audit(action, result, status="fail", backups=backups,
+                        extras={"delete_verify": verify_note} if verify_note else None)
         result.backups = backups
         return result
 
@@ -558,8 +581,40 @@ class Guard:
             msg += f"；将落地可执行文件: {meta['drop_file']}"
         return msg
 
+    def _verify_delete(self, action: Action) -> tuple:
+        """执行后校验删除是否真发生。
+
+        返回 ``(verdict, detail)``：
+        ``("passed", "")`` 确认目标已消失；``("still_exists", "<paths>")``
+        目标仍在（假删除）；``("skipped", "<reason>")`` 无法判断。
+
+        默认用本机 ``os.path.exists``；接入层传了 ``delete_verifier`` 就优先用它
+        （推荐走 server 自身的 ``get_file_info``：远程/容器 server 的路径空间与
+        本机不一致，本机探测会得出错误结论）。动作 metadata 显式声明
+        ``path_space="remote"`` 且没注入校验器时直接跳过——宁可标"未校验"，
+        也不要拿本机结果去误杀远程删除。
+        """
+        meta = action.metadata or {}
+        if self.delete_verifier is not None:
+            try:
+                verdict = self.delete_verifier(action)
+            except Exception as exc:  # noqa: BLE001
+                return "skipped", f"校验器异常: {exc}"
+            if verdict is True:
+                return "passed", ""
+            if verdict is False:
+                return "still_exists", f"：{', '.join(action.paths)}"
+            return "skipped", "校验器返回 None（无法判断）"
+        if meta.get("path_space") == "remote":
+            return "skipped", "远程路径空间，本机无法校验"
+        still = [p for p in action.paths if os.path.exists(p)]
+        if still:
+            return "still_exists", f"：{', '.join(still)}"
+        return "passed", ""
+
     def _audit(self, action: Action, result: GuardResult, status: str,
-               backups: Optional[List[str]] = None) -> None:
+               backups: Optional[List[str]] = None,
+               extras: Optional[Dict[str, Any]] = None) -> None:
         if self.audit is None:
             return
         rec = {
@@ -573,6 +628,9 @@ class Guard:
             "result": status,
             "backups": backups or [],
         }
+        # 删除后校验结论只挂在删除类记录上，避免污染其他动作的审计字段
+        if extras:
+            rec.update({k: v for k, v in extras.items() if v is not None})
         result.audit_record = self.audit.log(rec)
 
 

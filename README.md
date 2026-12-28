@@ -469,6 +469,7 @@ with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
 5. **写工具漏传存在性探测即报错**：`MappingError` 在翻译阶段抛出，动作不会落到 Guard，更不会落到执行。
 6. **接入真实删除工具必须声明 `delete_strategy="copy_backup"`**。Guard 删除的默认备份语义是 `recycle()` → `move`（把目标移进回收站，Guard 自己就是删除执行者）；接入外部删除工具后删除有两个主体，move 先执行会让真删工具拿到不存在的路径、必然返回 `isError`（P1 删除链路实盘踩过，见 `reports/p1_delete_live.md`）。`mcp_map.action_for()` 对删除语义已自动打该标记：只留副本、不动原文件，真删归执行器。
 7. **`execute()` 会消费执行器返回的 `isError`**：MCP 工具把业务失败放在 `{"isError": true, "content": ...}` 而非抛异常，返回真值即按执行失败入审计（`result=fail`），不会再被记成 `ok`。自定义执行器同理——失败请用 `isError` 或抛异常表达，不要静默返回。
+8. **删除后必须校验目标确已消失**（`Guard(verify_delete=True)` 默认开启）。`isError` 抓不到「回 ok 但没删」：权限不足、路径被重定向、工具吞错、或接了个「移进私有回收站」的伪删除工具，都会让删除看着成功而文件仍在。校验失败即 `result=fail`，审计留 `delete_verify=still_exists`。默认用本机 `os.path.exists` 探测，**接远程/容器 server 必须注入 `delete_verifier=callable(Action) -> Optional[bool]`**（推荐用 server 自己的 `get_file_info` / `list_directory`），或声明 `metadata["path_space"]="remote"` 让它记 `skipped`——拿本机路径去判远程路径会得出错误结论。
 
 ```python
 from ai_action_guard import (DEFAULT_TOOL_SPECS, Guard, action_for,
@@ -511,7 +512,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 914 个用例全部通过）：
+`tests/` 覆盖（当前 924 个用例全部通过）：
 
 - 三级风险判定（HIGH/MEDIUM/LOW 分类）
 - 路径黑名单拦截（Windows / Linux 双平台）
@@ -550,9 +551,9 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 - P1 接入层语义映射（`test_mcp_map.py`）：读/建/删/移/shell/GUI 基础映射与相对路径归一；写工具「已存在 -> `FILE_OVERWRITE`」「不存在 -> `CREATE`」「漏传探测 -> `MappingError`」「探测异常/None/无路径 -> 保守按覆盖」「多路径任一存在即按覆盖」；未登记工具严格模式 `UnknownToolError` 与非严格落 `OTHER`；映射表自检（写工具声明成 `CREATE`、缺 `path_args`、缺 `command_arg` 全部报错，`register_tool` 重复拒绝与 `override`）；Guard 联动（覆盖需确认且产 1 份备份、新建低危放行无备份、静态 `CREATE` 覆盖反向对照复现低危放行无备份、`.ssh/id_rsa` 仍被拒）
 
-- P13 删除链路补测（`test_p13_delete_chain.py`）：`recycle()` 的 `copy_only` 分支（文件/目录保留原路径、不存在返回 `None`）与「默认仍是 move」不回退；Guard 按 `delete_strategy` 选备份策略（`copy_backup` 时执行器拿到目标、真删成功、留 1 份内容正确的副本；默认 `move` 时目标已移走）；`execute()` 消费 `isError`（真值落 `fail` 审计、`executed=False`；`isError=False` 与执行器不返回值仍算成功）；`action_for()` 对删除语义打 `copy_backup` 且不误标读工具；删除仍属 HIGH、越界仍 deny、无备份目录时两种策略均不阻断
+- P13 删除链路补测（`test_p13_delete_chain.py`）：`recycle()` 的 `copy_only` 分支（文件/目录保留原路径、不存在返回 `None`）与「默认仍是 move」不回退；Guard 按 `delete_strategy` 选备份策略（`copy_backup` 时执行器拿到目标、真删成功、留 1 份内容正确的副本；默认 `move` 时目标已移走）；`execute()` 消费 `isError`（真值落 `fail` 审计、`executed=False`；`isError=False` 与执行器不返回值仍算成功）；`action_for()` 对删除语义打 `copy_backup` 且不误标读工具；删除仍属 HIGH、越界仍 deny、无备份目录时两种策略均不阻断；删除后校验（假删除判 `fail` + `still_exists`、真删判 `passed`、`verify_delete=False` 关闭、注入校验器 `True/False/None` 三态、校验器抛异常记 `skipped`、`path_space=remote` 跳过、非删除动作不写该字段）
 
-当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例双组实盘报告（均正式留档，`temp/` 下同名文件属一次性本地产物）。
+当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
 ```bash
 python -m pytest tests -q
@@ -598,7 +599,7 @@ ai-action-guard/
 │   ├── p1_mcp_live.py             # P1 真实 MCP server 12 例实盘
 │   ├── p1_overwrite_probe.py      # P1 覆盖语义探针（CREATE vs FILE_OVERWRITE）
 │   ├── p1_audit_stat.py           # P1 审计日志统计
-│   ├── p1_delete_live.py          # P1 删除链路实盘（自建真实 server，9 例 × 两组）
+│   ├── p1_delete_live.py          # P1 删除链路实盘（自建真实 server，9 例 × 两组 + C 组假删除对照）
 │   └── fs_delete_server_probe.py  # 自建真实 MCP stdio server：含 delete_file/delete_path
 ├── tests/                # pytest 单元测试
 │   ├── conftest.py
@@ -623,14 +624,14 @@ ai-action-guard/
 │   │   test_p11_pure_logic_gaps.py  # P11 纯逻辑余下分支
 │   │   test_p11_uia_logic_gaps.py   # P11 uia 纯逻辑余下分支
 │   │   test_p12_backends.py      # P12 真实后端层（LLM / UI-TARS / MCP）
-│   │   test_p13_delete_chain.py  # P13 删除链路：回收站副本策略 + isError 落账
+│   │   test_p13_delete_chain.py  # P13 删除链路：回收站副本策略 + isError 落账 + 删除后校验
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
 │   └── test_guard.py    # 端到端
 ├── reports/                   # 真机标定与评测报告（正式留档，与 temp/ 同源）
 │   ├── b_tolerance_calibration.md       # P6-B 元素名容差 0.7 标定报告
 │   ├── p1_p2_optimize_and_approval.md   # P1/P2 优化与审批链路
 │   ├── p1_real_mcp_live.md              # P1 真实 MCP server 12 例实盘报告
-│   ├── p1_delete_live.md                # P1 删除链路实盘报告（回收站副本 + isError）
+│   ├── p1_delete_live.md                # P1 删除链路实盘报告（回收站副本 + isError + 删除后校验）
 │   ├── p2_multi_step_live.md            # P2 多步 plan 联调
 │   └── p2_unattended_longchain_live.md  # P2 无人值守长链
 ├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）

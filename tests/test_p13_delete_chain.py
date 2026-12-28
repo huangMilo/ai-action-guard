@@ -147,14 +147,23 @@ def test_guard_executor_is_error_becomes_failure(tmp_path):
 
 
 def test_guard_executor_ok_dict_still_success(tmp_path):
-    """MCP 风格的正常返回（isError=False）不能被误判为失败。"""
+    """MCP 风格的正常返回（isError=False）不能被误判为失败。
+
+    注意执行器必须真删：本用例原本让执行器什么都不删却返回 ok，正好是
+    "假删除"样本，P1 补测后会被删除后校验判 fail（见第 4 节）。这里改成真删，
+    保留"正常 dict 返回不算失败"的原意。
+    """
     target = tmp_path / "y.txt"
     target.write_text("y", encoding="utf-8")
+
+    def executor(a):
+        os.remove(target)
+        return {"isError": False, "content": "ok"}
 
     result = _guard(tmp_path).execute(
         Action(type=ActionType.FILE_DELETE, paths=[str(target)],
                metadata={"delete_strategy": "copy_backup"}),
-        executor=lambda a: {"isError": False, "content": "ok"})
+        executor=executor)
 
     assert result.executed is True
 
@@ -223,3 +232,146 @@ def test_delete_without_backup_dir_still_executes(tmp_path, strategy):
     assert result.executed is True
     assert result.backups == []
     assert not target.exists()
+
+# ---------------------------------------------------------------------------
+# 4. 删除后校验：执行器"假删除"（返回 ok 但目标仍在）必须落成 fail
+# ---------------------------------------------------------------------------
+
+def _guard_v(tmp_path, **kw):
+    """带审计日志的 Guard，便于断言 delete_verify 字段。"""
+    kw.setdefault("audit_log", str(tmp_path / "audit_v.jsonl"))
+    return Guard(
+        backup_dir=str(tmp_path / "backups"),
+        confirm_gate=ConfirmGate(lambda desc: True),
+        **kw
+    )
+
+
+def _copy_backup_action(tmp_path, name="victim.txt"):
+    """copy_backup 语义：删掉由执行器完成，Guard 只留副本——校验才有判别力。"""
+    p = tmp_path / name
+    p.write_text("payload", encoding="utf-8")
+    return Action(type=ActionType.FILE_DELETE, paths=[str(p)],
+                  metadata={"delete_strategy": "copy_backup"}), p
+
+
+def test_fake_delete_detected_as_fail(tmp_path):
+    """执行器返回 ok 但目标还在 → 必须判 fail，不允许记 ok。"""
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path).execute(action, executor=lambda a: {"ok": True})
+
+    assert result.executed is False
+    assert "删除校验失败" in (result.reason or "")
+    assert p.exists(), "校验只做判定，不得替执行器删文件"
+    assert result.audit_record["result"] == "fail"
+    assert result.audit_record["delete_verify"] == "still_exists"
+
+
+def test_real_delete_passes_and_audits_verdict(tmp_path):
+    """真删 → ok，且审计留下 delete_verify=passed 证据。"""
+    action, p = _copy_backup_action(tmp_path)
+
+    def executor(a):
+        os.remove(p)
+        return {"isError": False}
+
+    result = _guard_v(tmp_path).execute(action, executor=executor)
+
+    assert result.executed is True
+    assert not p.exists()
+    assert result.audit_record["result"] == "ok"
+    assert result.audit_record["delete_verify"] == "passed"
+
+
+def test_verify_delete_can_be_disabled(tmp_path):
+    """verify_delete=False 保持旧行为：假删除仍记 ok。"""
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path, verify_delete=False).execute(
+        action, executor=lambda a: {"ok": True})
+
+    assert result.executed is True
+    assert p.exists()
+    assert "delete_verify" not in (result.audit_record or {})
+
+
+def test_injected_verifier_overrides_local_check(tmp_path):
+    """注入校验器优先：本机文件仍在，但校验器说已删 → passed。"""
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path, delete_verifier=lambda a: True).execute(
+        action, executor=lambda a: {"ok": True})
+
+    assert result.executed is True
+    assert result.audit_record["delete_verify"] == "passed"
+
+
+def test_injected_verifier_reports_still_exists(tmp_path):
+    """本机已删、但校验器（server 视角）说还在 → 判假删除。"""
+    action, p = _copy_backup_action(tmp_path)
+
+    def executor(a):
+        os.remove(p)
+        return {"isError": False}
+
+    result = _guard_v(tmp_path, delete_verifier=lambda a: False).execute(
+        action, executor=executor)
+
+    assert result.executed is False
+    assert "删除校验失败" in (result.reason or "")
+    assert result.audit_record["delete_verify"] == "still_exists"
+
+
+def test_verifier_none_means_skipped_not_fail(tmp_path):
+    """校验器无法判断（None）→ skipped，不误杀。"""
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path, delete_verifier=lambda a: None).execute(
+        action, executor=lambda a: {"ok": True})
+
+    assert result.executed is True
+    assert result.audit_record["delete_verify"] == "skipped"
+
+
+def test_verifier_exception_means_skipped(tmp_path):
+    """校验器自身异常 → skipped，不能把校验故障算成删除失败。"""
+    def boom(a):
+        raise RuntimeError("network down")
+
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path, delete_verifier=boom).execute(
+        action, executor=lambda a: {"ok": True})
+
+    assert result.executed is True
+    assert result.audit_record["delete_verify"] == "skipped"
+
+
+def test_remote_path_space_skips_local_probe(tmp_path):
+    """metadata 声明远程路径空间且无校验器 → 跳过本机探测。"""
+    p = tmp_path / "remote_victim.txt"
+    p.write_text("x", encoding="utf-8")
+    action = Action(type=ActionType.FILE_DELETE, paths=[str(p)],
+                    metadata={"delete_strategy": "copy_backup", "path_space": "remote"})
+    result = _guard_v(tmp_path).execute(action, executor=lambda a: {"ok": True})
+
+    assert result.executed is True, "远程路径不能被本机探测误杀"
+    assert result.audit_record["delete_verify"] == "skipped"
+
+
+def test_iserror_wins_over_verify(tmp_path):
+    """isError 先抛 → 走原有失败链路，校验不覆盖。"""
+    action, p = _copy_backup_action(tmp_path)
+    result = _guard_v(tmp_path).execute(
+        action, executor=lambda a: {"isError": True, "content": "denied"})
+
+    assert result.executed is False
+    assert "isError" in (result.reason or "")
+    assert "delete_verify" not in (result.audit_record or {})
+
+
+def test_non_delete_action_has_no_verify_field(tmp_path):
+    """非删除动作不带 delete_verify 字段。"""
+    p = tmp_path / "note.txt"
+    action = Action(type=ActionType.CREATE, paths=[str(p)],
+                    metadata={"risk_hint": "medium"})
+    result = _guard_v(tmp_path, auto_allow_medium=True).execute(
+        action, executor=lambda a: None)
+
+    assert "delete_verify" not in (result.audit_record or {})

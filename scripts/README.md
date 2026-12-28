@@ -47,7 +47,7 @@ python scripts\p1_mcp_live.py
 | `p1_mcp_live.py` | **主实盘**：12 例工具调用接 Guard，A 组拒中危 / B 组批中危各跑一遍 | `temp\p1_mcp_live.json`、`temp\p1_live_audit_<ts>.jsonl` |
 | `p1_overwrite_probe.py` | 覆盖语义探针：同一 `write_file` 分别映射 `CREATE` 与 `FILE_OVERWRITE` 的判定差异 | `temp\p1_overwrite_probe.json`、`temp\p1_probe_audit_*.jsonl` |
 | `p1_audit_stat.py` | 审计日志统计：UTF-8 合法性、decision/risk/result 分布、阻塞原因 | 仅终端输出 |
-| `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危各跑一遍；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
+| `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危 / C 组假删除执行器对照；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
 | `fs_delete_server_probe.py` | 自建真实 MCP stdio server（5 工具，含 `delete_file` / `delete_path`），供上一条脚本拉起 | 无（被当作子进程） |
 
 ## 预期结果（2026-12-28 实测基线）
@@ -76,9 +76,11 @@ python scripts\p1_mcp_live.py
 | 分组 | 确认弹窗 | 真实发往 server | 说明 |
 |---|---|---|---|
 | A 拒绝高危 | 5 次 | 0 次 | D01/D02/D06/D07/D08 高危 `confirm` 未批准，D03/D04/D05/D09 越界/系统/敏感 `deny` |
-| B 批准高危 | 5 次 | 5 次 | 4 例真删成功且各留 1 份内容正确的回收站副本，D08 删不存在路径落 `fail` |
+| B 批准高危 | 5 次 | 5 次 | 4 例真删成功且各留 1 份内容正确的回收站副本、`delete_verify=passed`，D08 删不存在路径落 `fail` |
+| C 假删除对照 | 2 次 | 2 次（仅探测） | 执行器回 `isError=False` 但不调 server，D06/D07 均判 `fail` + `delete_verify=still_exists`，目标仍在 |
 
-审计（18 条）：`U+FFFD = 0`，`decision deny 13 / allow 5`，`result blocked 13 / ok 4 / fail 1`。
+审计（20 条）：`U+FFFD = 0`，`decision deny 13 / allow 7`，`result blocked 13 / ok 4 / fail 3`，
+`delete_verify passed 4 / still_exists 2 / 缺省 14`。
 
 ## 注意
 

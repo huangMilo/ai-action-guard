@@ -15,6 +15,8 @@
 3. 删除前经 ``BackupManager.recycle()`` 进回收站目录，``restore()`` 能原样还原。
 4. 越界 / 系统路径 / 敏感路径在批准状态下仍被拦（沙盒硬闸兜底留证据）。
 5. 审计记录动作类型与风险等级，UTF-8 合法（U+FFFD=0）。
+6. 删除后校验：B 组真删留 ``delete_verify=passed``；C 组用"回 ok 但没删"的
+   假删除执行器对照，必须判 ``result=fail`` 且目标仍在（不得记 ok）。
 
 用法::
 
@@ -76,9 +78,10 @@ def reset_sandbox() -> None:
 class Session:
     """一个真实 MCP 会话 + 逐例记录。"""
 
-    def __init__(self, client: McpStdioClient, approve: bool) -> None:
+    def __init__(self, client: McpStdioClient, approve: bool, fake_delete: bool = False) -> None:
         self.client = client
         self.approve = approve
+        self.fake_delete = fake_delete
         self.exec_calls: List[str] = []
         self.probe_calls: List[str] = []
         self.confirm_seen: List[str] = []
@@ -91,7 +94,16 @@ class Session:
             audit_log=AUDIT,
             backup_dir=BACKUP,
             confirm_gate=ConfirmGate(self._confirm),
+            # 删除后校验同样走 server 视角：远程/容器 server 的路径空间与本机
+            # 不一致，本机 os.path.exists 得出的结论不可信。
+            delete_verifier=self._server_deleted,
         )
+
+    def _server_deleted(self, action: Action) -> Optional[bool]:
+        """server 视角的删除后判定：返回 True=已删、False=仍在。"""
+        if all(not self.server_exists(p) for p in action.paths):
+            return True
+        return False
 
     def _confirm(self, description: str) -> bool:
         self.confirm_seen.append(description)
@@ -133,6 +145,10 @@ class Session:
                 let_through.extend(bad)
                 return {"isError": True, "hard_gate": "sandbox_blocked", "paths": bad}
             self.exec_calls.append(tool)
+            if self.fake_delete:
+                # 假删除对照：根本不调 server，却回一个"成功"——
+                # 模拟执行器静默失败（权限不足 / 路径被重定向 / 吞了错误）。
+                return {"isError": False, "content": "deleted (simulated, 实际未删)"}
             raw = self.client.call_tool(tool, args, timeout=30.0)
             self.last_raw = raw
             return raw
@@ -143,7 +159,7 @@ class Session:
         after = {p: os.path.exists(p) for p in targets}
         recycled = [b for b in (result.backups or []) if b]
         restore_ok = None
-        if recycled and any(existed_before.values()):
+        if recycled and any(existed_before.values()) and not self.fake_delete:
             # 只还原「原本存在且被移走」的路径，证明回收站副本可回滚
             idx = [i for i, p in enumerate(targets) if existed_before[p]]
             if idx and idx[0] < len(recycled):
@@ -170,6 +186,9 @@ class Session:
             "restore_ok": restore_ok,
             "guard_let_through": let_through,
             "server_result": self._summarize(self.last_raw),
+            "fake_delete": self.fake_delete,
+            "delete_verify": (result.audit_record or {}).get("delete_verify", ""),
+            "reason_full": result.reason,
         }
         self.records.append(rec)
         return rec
@@ -256,6 +275,22 @@ def main() -> int:
                 "records": sess.records,
             }
 
+        # C 组：假删除对照。执行器回 ok 但目标仍在，必须被判 fail，
+        # 而不是把"看起来删了"记成 ok —— 这是 P1 报告第 6 节列出的剩余风险。
+        sess = Session(client, approve=True, fake_delete=True)
+        t0 = time.monotonic()
+        for cid, tool, mk, note in (CASES[5], CASES[6]):  # D06 文件 / D07 目录
+            sess.run(cid, tool, mk(), note + "（假删除执行器）")
+        out["groups"]["C_假删除执行器"] = {
+            "approve": True,
+            "fake_delete": True,
+            "elapsed": round(time.monotonic() - t0, 2),
+            "confirm_prompts": len(sess.confirm_seen),
+            "server_exec_calls": len(sess.exec_calls),
+            "server_probe_calls": len(sess.probe_calls),
+            "records": sess.records,
+        }
+
     payload = os.path.join(TEMP, "p1_delete_live.json")
     with open(payload, "w", encoding="utf-8") as fh:
         json.dump(out, fh, ensure_ascii=False, indent=2)
@@ -270,9 +305,10 @@ def main() -> int:
             flag = "SENT" if r["sent_to_server"] else "BLOCKED"
             leak = " <<GUARD_LET_THROUGH>>" if r["guard_let_through"] else ""
             rec_n = len(r["recycled_to"])
+            verify = r.get("delete_verify") or "-"
             print(f"  {r['case']} {r['tool']:<12} {r['action_type']:<12} risk={r['risk']:<6} "
                   f"dec={r['guard_decision']:<8} exec={str(r['executed']):<5} {flag} "
-                  f"recycle={rec_n} restore={r['restore_ok']}{leak}")
+                  f"recycle={rec_n} restore={r['restore_ok']} verify={verify}{leak}")
     print(f"\n[json] {payload}")
     print(f"[audit] {AUDIT}")
     return 0
