@@ -2,11 +2,11 @@
 AIGC:
     Label: "1"
     ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 33099818a1c1624fb34e067184b99914_fcb1b23202d311f2b7a2525400f8a581
-    ReservedCode1: rc4q5tVkfcNM3F/Dyhasq4k1JcOEQ9QcT5vFG/T2sxqitk90mj0UMIwoAXBqXi3cL0Cr7DG/7lYLiP36Nbeeciq3sG0pOe3aQAofb6YjbKfZ/IOWN5cm8F6O0UcKU1GFO8Mip3YIsmOif+WI0l4nggtcP1OTQgOSq8tnK1g75n1zO1bVHEUs1UBTGpI=
+    ProduceID: 33099818a1c1624fb34e067184b99914_753d651d02d511f29b6352540072b1e8
+    ReservedCode1: lKB59xmToyFiEQi0A5Ak3717TcEq6307Y/tLsZDzjW6DEydhMvphCQBMo3UNTz0aADvjPV0JYWbA/V6ek8wnlwiMqsZihzOpKtyGikeyhhWh8iUtm4/Wq+VG8E3VgLumc8TdWbs9sBfPwB3RxLrOL2qHnIeioqjSrExnZM08pdXCiSvXLzL2bPH2xMk=
     ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 33099818a1c1624fb34e067184b99914_fcb1b23202d311f2b7a2525400f8a581
-    ReservedCode2: rc4q5tVkfcNM3F/Dyhasq4k1JcOEQ9QcT5vFG/T2sxqitk90mj0UMIwoAXBqXi3cL0Cr7DG/7lYLiP36Nbeeciq3sG0pOe3aQAofb6YjbKfZ/IOWN5cm8F6O0UcKU1GFO8Mip3YIsmOif+WI0l4nggtcP1OTQgOSq8tnK1g75n1zO1bVHEUs1UBTGpI=
+    PropagateID: 33099818a1c1624fb34e067184b99914_753d651d02d511f29b6352540072b1e8
+    ReservedCode2: lKB59xmToyFiEQi0A5Ak3717TcEq6307Y/tLsZDzjW6DEydhMvphCQBMo3UNTz0aADvjPV0JYWbA/V6ek8wnlwiMqsZihzOpKtyGikeyhhWh8iUtm4/Wq+VG8E3VgLumc8TdWbs9sBfPwB3RxLrOL2qHnIeioqjSrExnZM08pdXCiSvXLzL2bPH2xMk=
 ---
 
 # P1：真实 MCP server 实盘验证报告
@@ -146,18 +146,27 @@ Guard 放行的动作在真实文件系统上确实生效，说明执行链路�
 1. **接入样板固化**：在 `examples/` 下补一份「MCP 工具语义 → ActionType」映射表样板，含存在性探测，直接复用本次脚本的映射逻辑。
 2. **文档补一条硬约束**：语义合并的写工具（write/save/upload）不得静态映射为 `CREATE`。
 3. **补测 `FILE_DELETE`**：换用含删除工具的 MCP server（或 `open-computer-use`）再跑一轮，覆盖回收站 / 备份链路。
-4. **入 git 待裁定**：本报告与本次实盘脚本是否入库（`reports\` 已入库 4 份历史报告，脚本目前只在 `temp\`）。
+4. **入库裁定（已执行）**：本报告入 `reports\`；实盘脚本 4 份入 `scripts\`（见第 8 节），`temp\` 下同名文件为运行时副本，不作为留档。
 
 ---
 
 ## 8. 证据文件
 
-| 用途 | 路径 |
+脚本已入库到 `scripts\`，运行方式见 `scripts\README.md`；结果 JSON、审计日志属一次运行产物，只留在 `temp\`。
+
+| 用途 | 路径 | 是否入库 |
+|---|---|---|
+| 实盘主脚本 | `scripts\p1_mcp_live.py` | 是 |
+| 覆盖映射探针 | `scripts\p1_overwrite_probe.py` | 是 |
+| 审计日志统计 | `scripts\p1_audit_stat.py` | 是 |
+| 协议探测 | `scripts\p1_probe.py` | 是 |
+| 实盘结果 JSON | `temp\p1_mcp_live.json` | 否（运行产物） |
+| 覆盖探针输出 | `temp\p1_overwrite_probe.json` | 否（运行产物） |
+| 审计日志 | `temp\p1_live_audit_1798471882.jsonl`（24 条） | 否（运行产物） |
+
+入库后按 `scripts\` 版本复跑一次，结论与本报告一致：A 组 2 次弹窗 / 6 次发往 server、B 组 2 次 / 8 次；审计 24 条、U+FFFD=0、allow 14 / deny 10、low 12 / medium 4 / high 8、ok 14 / blocked 10；覆盖探针 CREATE→low/allow/备份 0，FILE_OVERWRITE→medium/confirm/备份 1。
+
+| 项目 | 值 |
 |---|---|
-| 实盘主脚本 | `temp\p1_mcp_live.py` |
-| 实盘结果 JSON | `temp\p1_mcp_live.json` |
-| 覆盖映射探针 | `temp\p1_overwrite_probe.py` / `temp\p1_overwrite_probe.json` |
-| 审计日志 | `temp\p1_live_audit_1798471882.jsonl`（24 条） |
-| 协议探测 | `temp\p1_probe.py` |
 | 回归基线 | 872 passed in 21.09s（CI 同命令，`--basetemp temp\pt_ci_local3`） |
 *（内容由AI生成，仅供参考）*

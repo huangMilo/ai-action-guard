@@ -77,6 +77,10 @@ python -m pytest tests -q
 # 3. 运行集成示例
 python examples/open_computer_use_mcp.py
 python examples/ui_tars_integration.py
+
+# 4. 跑实盘验证脚本（需 Node/npx，见 scripts/README.md）
+python scripts/p1_probe.py
+python scripts/p1_mcp_live.py
 ```
 
 最小用法：
@@ -583,6 +587,13 @@ ai-action-guard/
 │   ├── mcp_tool_mapping.py        # MCP 工具语义映射 + 存在性探测（P1 推荐写法）
 │   ├── ui_tars_integration.py     # 对接 UI-TARS 动作入口
 │   └── uia_executor.py
+├── scripts/                   # 真机 / 实盘验证脚本（需真实外部进程，不进 CI）
+│   ├── _live_env.py               # 仓库根与 Node/npx 定位（环境变量覆盖）
+│   ├── README.md                  # 运行前置、预期结果、注意事项
+│   ├── p1_probe.py                # P1 MCP server 握手与工具清单探测
+│   ├── p1_mcp_live.py             # P1 真实 MCP server 12 例实盘
+│   ├── p1_overwrite_probe.py      # P1 覆盖语义探针（CREATE vs FILE_OVERWRITE）
+│   └── p1_audit_stat.py           # P1 审计日志统计
 ├── tests/                # pytest 单元测试
 │   ├── conftest.py
 │   ├── fixtures/p6_name_pairs.json  # 真机名称漂移固化样本（标定回归用）
@@ -609,8 +620,11 @@ ai-action-guard/
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
 │   └── test_guard.py    # 端到端
 ├── reports/                   # 真机标定与评测报告（正式留档，与 temp/ 同源）
-│   ├── b_tolerance_calibration.md  # P6-B 元素名容差 0.7 标定报告
-│   └── p1_real_mcp_live.md         # P1 真实 MCP server 12 例实盘报告
+│   ├── b_tolerance_calibration.md       # P6-B 元素名容差 0.7 标定报告
+│   ├── p1_p2_optimize_and_approval.md   # P1/P2 优化与审批链路
+│   ├── p1_real_mcp_live.md              # P1 真实 MCP server 12 例实盘报告
+│   ├── p2_multi_step_live.md            # P2 多步 plan 联调
+│   └── p2_unattended_longchain_live.md  # P2 无人值守长链
 ├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）
 ├── .gitignore
 ├── LICENSE                    # MIT
