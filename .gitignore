@@ -19,6 +19,9 @@ pt_*/
 # 本项目的本地工作目录（报告、临时脚本、烟测产物），需要留档时用 git add -f
 temp/
 
+# 覆盖率产物（coverage run 产生，名字可能带后缀）
+.coverage*
+
 # 编辑器 / 系统
 .vscode/
 .idea/
