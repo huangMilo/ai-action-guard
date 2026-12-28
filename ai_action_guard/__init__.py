@@ -18,6 +18,9 @@ from .breaker import Breaker
 from .confirm import (CallbackConfirmHandler, CliConfirmHandler, ConfirmGate,
                       SessionAllowlist, TimeoutConfirmHandler)
 from .guard import Guard
+from .mcp_map import (DEFAULT_TOOL_SPECS, MappingError, ToolSemantics, ToolSpec,
+                      UnknownToolError, action_for, register_tool, spec_of,
+                      suspect_static_create, validate_specs)
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .parser import classify_text, parse_gui_action, parse_shell_command
 from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
@@ -38,6 +41,8 @@ __version__ = "0.1.0"
 __all__ = [
     "Action", "ActionType", "Decision", "GuardDecision", "GuardResult", "RiskLevel",
     "Guard", "AuditLogger", "BackupManager", "Breaker",
+    "DEFAULT_TOOL_SPECS", "MappingError", "ToolSemantics", "ToolSpec", "UnknownToolError",
+    "action_for", "register_tool", "spec_of", "suspect_static_create", "validate_specs",
     "CallbackConfirmHandler", "CliConfirmHandler", "ConfirmGate", "SessionAllowlist",
     "TimeoutConfirmHandler",
     "KillSwitch", "DEFAULT_HOTKEYS", "install_default", "parse_hotkey",
