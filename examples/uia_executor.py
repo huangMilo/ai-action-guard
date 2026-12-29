@@ -27,6 +27,17 @@ import uiautomation as auto
 
 from ai_action_guard import Guard
 from ai_action_guard.models import Action, Decision, GuardResult, RiskLevel
+from ai_action_guard.plan_segment import (SEG_DECISION_RETRIES, SEG_MAX_SEGMENTS,
+                                          SEG_MAX_STEPS, SEG_TOTAL_STEP_LIMIT,
+                                          STOP_DECISION_ERROR, STOP_DONE,
+                                          STOP_INTENT_HIGH, STOP_NO_PROGRESS,
+                                          STOP_SEGMENT_LIMIT, STOP_STEP_FAILED,
+                                          STOP_STEP_LIMIT, STOP_TASK_AMBIGUOUS,
+                                          done_verdict, is_no_progress,
+                                          parse_segment, render_progress,
+                                          repeats_recent, segment_budget,
+                                          segment_prompt, segment_signature,
+                                          should_stop)
 from ai_action_guard.uia import (MAX_PLAN_STEPS, PLAN_STEP_SOFT_LIMIT,
                                  PLAN_WAIT_INTERVAL, PLAN_WAIT_MAX_POLLS,
                                  PLAN_WAIT_TIMEOUT, ElementRef, RemapResult,
@@ -513,83 +524,110 @@ class UiaBridge:
             getattr(self, "plan_wait_max_polls", PLAN_WAIT_MAX_POLLS))
         for i, step in enumerate(steps, 1):
             allow_index = (i == 1) or not allow_real
-            # 第 2 步起在等待预算内轮询：动作做完到目标进 UIA 树之间有时间差，
-            # 不等就会把「还没渲染」误判成「找不到目标」而中止整条计划。
-            snap, ref, op, value, why, bad, wait_info = self._locate_step(
-                step, norm, step_no=i, allow_index=allow_index, first_snap=plan_snap)
-            if bad:
-                decision = "denied" if bad == "deny" else "clarify"
+            snap, ok, decision, why, item, wait_info, remap = self._exec_step(
+                step, norm, alias_hits, step_no=i, allow_index=allow_index,
+                first_snap=plan_snap, dec_elapsed=dec_elapsed, label=f"第 {i} 步",
+                extra={"plan_step": i, "plan_total": len(steps)},
+                dry_run=not allow_real)
+            done_cnt = len(trace)
+            if item is not None:
+                # 失败步也入 trace：上层要能区分「做了但没通过」和「没做」
+                trace.append(item)
+            if not ok:
                 out = self._plan_result(task, norm, alias_hits, raw, trace, decision, why,
                                         snap, t0, dec_elapsed=dec_elapsed,
-                                        failed_step=i, steps_total=len(steps),
-                                        steps_done=i - 1, wait=wait_info.get("wait"),
-                                        budget=budget)
-                return out
-
-            if i == 1:
-                # 决策耗时已花掉：按单步同款逻辑把目标对齐到执行时的真实元素树
-                snap, ref, ok, why2, remap_info = self._refresh_ref(snap, ref, dec_elapsed)
-                if not ok:
-                    return self._plan_result(task, norm, alias_hits, raw, trace, "clarify",
-                                             why2, snap, t0, remap=remap_info,
-                                             dec_elapsed=dec_elapsed, failed_step=i,
-                                             steps_total=len(steps), steps_done=i - 1)
-            else:
-                ok, why2 = verify_ref(snap, ref)
-                if not ok:
-                    return self._plan_result(task, norm, alias_hits, raw, trace, "clarify",
-                                             f"第 {i} 步目标身份校验失败：{why2}", snap, t0,
-                                             dec_elapsed=dec_elapsed, failed_step=i,
-                                             steps_total=len(steps), steps_done=i - 1)
-
-            action = build_action(norm, op, ref, value, agent=self.agent,
-                                  extra={"alias_hits": alias_hits, "snap_id": snap.snap_id,
-                                         "plan_step": i, "plan_total": len(steps)})
-
-            def _dry(a: Action, _ref: ElementRef = ref) -> None:
-                self.last_exec = {"dry_run": True, "element": _ref.label(),
-                                  "would_call": a.metadata.get("op")}
-
-            res: GuardResult = self.guard.execute(
-                action,
-                executor=_dry if not allow_real else
-                (lambda a, _ref=ref: self.execute(a, _ref)))
-            decision = "executed" if res.executed else (
-                "denied" if res.decision == Decision.DENY else "pending_confirm")
-            trace.append({
-                "step": i,
-                "op": op,
-                "target": ref.label(),
-                "pid": ref.pid,
-                "runtime_id": list(ref.runtime_id),
-                "risk": res.risk.value if res.risk else None,
-                "decision": decision,
-                "executed": res.executed,
-                "dry_run": not allow_real,
-                "reason": res.reason,
-                "exec_info": self.last_exec if res.executed else None,
-                "snap_id": snap.snap_id,
-                "wait": wait_info.get("wait"),
-            })
-            if not res.executed:
-                out = self._plan_result(task, norm, alias_hits, raw, trace, decision,
-                                        f"第 {i} 步未通过，整条计划终止：{res.reason}",
-                                        snap, t0, dec_elapsed=dec_elapsed,
-                                        failed_step=i, steps_total=len(steps),
-                                        steps_done=i - 1)
-                out["risk"] = res.risk.value if res.risk else None
+                                        remap=remap, failed_step=i,
+                                        steps_total=len(steps), steps_done=done_cnt,
+                                        wait=wait_info.get("wait"), budget=budget)
+                out["risk"] = (item or {}).get("risk")
                 return out
 
         out = self._plan_result(task, norm, alias_hits, raw, trace, "executed",
                                f"{len(trace)} 步全部通过并执行完成", snap, t0,
                                dec_elapsed=dec_elapsed, steps_total=len(steps),
                                steps_done=len(trace))
-        ranks = {r["risk"] for r in trace if r["risk"]}
-        for level in (RiskLevel.HIGH, RiskLevel.MEDIUM, RiskLevel.LOW):
-            if level.value in ranks:
-                out["risk"] = level.value
-                break
+        out["risk"] = self._trace_risk(trace)
         return out
+
+    @staticmethod
+    def _trace_risk(trace: List[Dict]) -> Optional[str]:
+        """一段执行记录里出现过的最高风险等级。"""
+        for level in (RiskLevel.HIGH, RiskLevel.MEDIUM, RiskLevel.LOW):
+            if any(r.get("risk") == level.value for r in trace):
+                return level.value
+        return None
+
+    def _exec_step(self, step: Dict, norm: str, alias_hits, *, step_no: int,
+                   allow_index: bool, first_snap: Optional[Snapshot],
+                   dec_elapsed: Optional[float], label: str,
+                   extra: Optional[Dict] = None, dry_run: bool = False):
+        """执行计划中的一步（run_plan 与 run_segments 共用同一套语义）。
+
+        返回 (snap, ok, decision, why, item, wait_info, remap)。
+
+        顺序不可调换，且两条路径必须完全一致，否则「多步」与「分段」会走出两套护栏：
+          1. 定位：第 2 步起在等待预算内轮询「等目标出现」——动作做完到目标进 UIA
+             树之间有时间差（开始菜单 0.3～0.6 s，新窗口更久），不等就会把「还没
+             渲染」误判成「找不到目标」而中止整条链；
+          2. 目标对齐：首步走 _refresh_ref（TTL 续期 → 超预算重建 + RuntimeId 重映射），
+             后续步走 verify_ref（pid + RuntimeId + 名称未漂移）；
+          3. build_action 打 risk_hint → Guard.execute 判定 → 真的执行。
+        item 为 None 表示该步在「进入护栏之前」就被拦下（定位失败 / 身份校验失败），
+        此时不产生执行记录，便于上层把「没做」和「做了但没通过」区分开。
+        """
+        snap, ref, op, value, why, bad, wait_info = self._locate_step(
+            step, norm, step_no=step_no, allow_index=allow_index, first_snap=first_snap)
+        if bad:
+            return (snap, False, "denied" if bad == "deny" else "clarify", why,
+                    None, wait_info, None)
+
+        remap = None
+        if step_no == 1:
+            # 决策耗时已花掉：按单步同款逻辑把目标对齐到执行时的真实元素树
+            snap, ref, ok, why2, remap = self._refresh_ref(
+                snap, ref, dec_elapsed if dec_elapsed is not None else 0.0)
+            if not ok:
+                return snap, False, "clarify", why2, None, wait_info, remap
+        else:
+            ok, why2 = verify_ref(snap, ref)
+            if not ok:
+                return (snap, False, "clarify", f"{label}目标身份校验失败：{why2}",
+                        None, wait_info, None)
+
+        meta = {"alias_hits": alias_hits, "snap_id": snap.snap_id}
+        meta.update(extra or {})
+        action = build_action(norm, op, ref, value, agent=self.agent, extra=meta)
+
+        def _dry(a: Action, _ref: ElementRef = ref) -> None:
+            self.last_exec = {"dry_run": True, "element": _ref.label(),
+                              "would_call": a.metadata.get("op")}
+
+        res: GuardResult = self.guard.execute(
+            action,
+            executor=_dry if dry_run else
+            (lambda a, _ref=ref: self.execute(a, _ref)))
+        decision = "executed" if res.executed else (
+            "denied" if res.decision == Decision.DENY else "pending_confirm")
+        item = {
+            "step": step_no,
+            "op": op,
+            "target": ref.label(),
+            "value": value,
+            "pid": ref.pid,
+            "runtime_id": list(ref.runtime_id),
+            "risk": res.risk.value if res.risk else None,
+            "decision": decision,
+            "executed": res.executed,
+            "dry_run": dry_run,
+            "reason": res.reason,
+            "exec_info": self.last_exec if res.executed else None,
+            "snap_id": snap.snap_id,
+            "wait": wait_info.get("wait"),
+        }
+        if not res.executed:
+            return (snap, False, decision, f"{label}未通过，链终止：{res.reason}",
+                    item, wait_info, remap)
+        return snap, True, decision, res.reason, item, wait_info, remap
 
     def _plan_result(self, task, norm, alias_hits, raw, trace, decision, reason,
                      snap: Optional[Snapshot], t0, dec_elapsed: Optional[float] = None,
@@ -629,6 +667,216 @@ class UiaBridge:
             "wait": wait,
             "wait_total": round(sum((s.get("wait") or {}).get("waited", 0.0)
                                     for s in trace), 3) if trace else 0.0,
+            "elapsed": round(time.monotonic() - t0, 2),
+        }
+
+    # ---------- P2 无人值守：上层任务切分 ----------
+
+    def run_segments(self, task: str,
+                     decider: Callable[[str, str], Optional[Dict]],
+                     extra_check: Optional[Callable[[str, Snapshot], Tuple[bool, str]]] = None,
+                     allow_real: bool = True,
+                     max_segments: int = SEG_MAX_SEGMENTS,
+                     step_limit: int = SEG_TOTAL_STEP_LIMIT,
+                     segment_steps: int = SEG_MAX_STEPS,
+                     decision_retries: int = SEG_DECISION_RETRIES) -> Dict:
+        """长任务切成 ≤4 步的短段，逐段重新看界面决策后再执行。
+
+        与 run_plan 的唯一区别是「一次问模型多少」：run_plan 一次要整条计划，
+        run_segments 每轮只要一段。执行完重新取快照，把已完成动作作为事实陈述
+        回灌，再问下一段。模型的规划跨度因此始终落在它能稳定完成的区间内
+        （4 步链式成功率约 0.636，6 步约 0.51），而护栏语义完全不变。
+
+        安全边界（全部 fail-closed，与单步 / 多步同一套）：
+          1. 每步独立 Guard.execute，跨段不累积授权、不复用上一段判定结论；
+          2. 任一步非 executed 立即终止，已执行步骤不回滚（UIA 无回滚能力），
+             如实上报到第几段第几步；
+          3. 段首步允许编号定位（快照刚取），段内第 2 步起禁止（真执行模式）；
+          4. 本段首步复读最近动作、或整段与上一段动作完全相同 → 判原地打转终止，
+             不重跑；编号型目标不参与复读比较，避免误杀同名不同控件的正常任务；
+          5. 全程零步就宣布完成不接受；done 与 steps 并存判矛盾；段决策不合规
+             允许一次带原因的纠错重问，再不合规即终止；
+          6. 段数 / 总步数双上限，任一耗尽即停，不靠模型自己收敛。
+        """
+        t0 = time.monotonic()
+        norm, alias_hits = normalize_task(task)
+        plan_snap, _table = self.table(force=True)
+
+        ambiguous, why = detect_ambiguity(norm, plan_snap.names())
+        if extra_check is not None:
+            ok, reason = extra_check(norm, plan_snap)
+            if not ok:
+                ambiguous, why = True, reason
+        if ambiguous:
+            return self._segment_result(task, norm, alias_hits, STOP_TASK_AMBIGUOUS,
+                                        "clarify", why, [], 0, None, plan_snap, t0,
+                                        max_segments, step_limit)
+
+        intent_risk, intent_reason = judge_task_intent(norm)
+        if intent_risk == RiskLevel.HIGH:
+            out = self._segment_result(
+                task, norm, alias_hits, STOP_INTENT_HIGH, "denied",
+                f"任务意图为高危，整条任务拒绝：{intent_reason}", [], 0, None,
+                plan_snap, t0, max_segments, step_limit)
+            out["risk"] = intent_risk.value
+            return out
+
+        records: List[Dict] = []
+        seg_raws: List[Dict] = []
+        history: List[Tuple] = []
+        prev_sig: Tuple = ()
+        snap = plan_snap
+        seg = 0
+        dec_total = 0.0
+        retries_left = max(0, int(decision_retries))
+        last_error = ""
+        last_decision = "clarify"
+        failed_at: Optional[Dict] = None
+        stop = None
+        detail = ""
+
+        while True:
+            stop = should_stop(seg, len(records), max_segments, step_limit)
+            if stop:
+                detail = (f"达到上限（已用 {seg} 段 / {len(records)} 步，"
+                          f"上限 {max_segments} 段 / {step_limit} 步），"
+                          f"已执行的步骤保留，不重跑")
+                break
+
+            seg += 1
+            prompt = segment_prompt(norm, records, seg - 1, len(records),
+                                    max_segments, step_limit)
+            if last_error:
+                prompt += f"\n上一轮输出不合规，原因：{last_error}"
+
+            t_dec = time.monotonic()
+            raw = decider(prompt, render_table(snap))
+            seg_dec = time.monotonic() - t_dec
+            dec_total += seg_dec
+            self.policy.observe(seg_dec)
+            obj = raw if isinstance(raw, dict) else parse_model_output(str(raw or ""))
+            if isinstance(obj, dict):
+                seg_raws.append(obj)
+
+            seg_steps, done, err = parse_segment(obj)
+            if done:
+                accept, dwhy = done_verdict(True, len(records), 0)
+                if not accept:
+                    if retries_left > 0:
+                        retries_left -= 1
+                        last_error, seg = dwhy, seg - 1
+                        continue
+                    stop, detail = STOP_DECISION_ERROR, dwhy
+                    break
+                stop, detail, last_decision = STOP_DONE, dwhy, "executed"
+                break
+            if err:
+                if retries_left > 0:
+                    retries_left -= 1
+                    last_error, seg = err, seg - 1
+                    continue
+                stop, detail = STOP_DECISION_ERROR, err
+                break
+            last_error = ""
+
+            sig = segment_signature(seg_steps)
+            if len(records) + len(seg_steps) > step_limit:
+                # 预算严格不超：宁可不执行这一段，也不截断它（截断会破坏模型给的语义）
+                stop = STOP_STEP_LIMIT
+                detail = (f"本段 {len(seg_steps)} 步会使总步数达到 "
+                          f"{len(records) + len(seg_steps)}，超过上限 {step_limit}，"
+                          f"该段未执行")
+                break
+            if is_no_progress(prev_sig, sig):
+                stop = STOP_NO_PROGRESS
+                detail = ("本段动作与上一段完全相同（同 op / 同目标 / 同值），"
+                          "判定为原地打转，终止且不重跑")
+                break
+            # 只看紧邻的上一步：原地打转的典型形态就是「下一步和刚做完的那步一样」，
+            # 窗口放大到 2 会把「关掉菜单再打开同一个菜单」这类正常任务误判成打转。
+            dup = repeats_recent(seg_steps[0], history, window=1)
+            if dup:
+                stop = STOP_NO_PROGRESS
+                detail = (f"第 {seg} 段首步 {dup[0]}「{dup[2]}」与最近已执行动作重复，"
+                          f"判定为原地打转，终止且不重跑")
+                break
+
+            failed = None
+            for i, step in enumerate(seg_steps, 1):
+                allow_index = (i == 1) or not allow_real
+                snap, ok, decision, why, item, _wait, _remap = self._exec_step(
+                    step, norm, alias_hits, step_no=i, allow_index=allow_index,
+                    first_snap=snap, dec_elapsed=seg_dec if i == 1 else None,
+                    label=f"第 {seg} 段第 {i} 步",
+                    extra={"segment": seg, "seg_step": i,
+                           "seg_total": len(seg_steps),
+                           "step_total": len(records) + i},
+                    dry_run=not allow_real)
+                if item is not None:
+                    records.append(dict(item, segment=seg, seg_step=i))
+                if not ok:
+                    failed = (decision, why, i)
+                    break
+
+            if failed is not None:
+                stop = STOP_STEP_FAILED
+                last_decision = failed[0]
+                failed_at = {"segment": seg, "step": failed[2],
+                             "steps_executed": sum(1 for r in records if r.get("executed"))}
+                detail = failed[1]
+                break
+
+            prev_sig = sig
+            history.extend(sig)
+            # 段末重新取快照：下一段必须看当前真实界面，不复用上一段的结论
+            snap, _t = self.table(force=True)
+
+        segs_done = max((r["segment"] for r in records), default=0)
+        if stop == STOP_DONE:
+            last_decision = "executed"
+        elif stop != STOP_STEP_FAILED:
+            last_decision = "clarify"
+        return self._segment_result(task, norm, alias_hits, stop, last_decision, detail,
+                                    records, segs_done, failed_at, snap, t0,
+                                    max_segments, step_limit, seg_raws, dec_total)
+
+    def _segment_result(self, task, norm, alias_hits, stop: Optional[str], decision,
+                        reason, records: List[Dict], segments_done: int,
+                        failed_at: Optional[Dict], snap: Optional[Snapshot], t0,
+                        max_segments: int = SEG_MAX_SEGMENTS,
+                        step_limit: int = SEG_TOTAL_STEP_LIMIT,
+                        seg_raws: Optional[List[Dict]] = None,
+                        dec_total: Optional[float] = None) -> Dict:
+        budget = segment_budget(segments_done, len(records), max_segments, step_limit)
+        return {
+            "task": task,
+            "normalized": norm,
+            "alias_hits": alias_hits,
+            "mode": "segment",
+            "plan_mode": True,          # 与多步结果同构，上层可统一处理
+            "decision": decision,
+            "stop": stop,
+            "reason": reason,
+            "risk": self._trace_risk(records),
+            "executed": decision == "executed",
+            "steps_total": None,
+            "steps_done": sum(1 for r in records if r.get("executed")),
+            "segments_done": segments_done,
+            "failed_step": (failed_at or {}).get("step"),
+            "failed_segment": (failed_at or {}).get("segment"),
+            "steps": records,
+            "segment_raws": seg_raws or [],
+            "progress": render_progress(records),
+            "exec_info": records[-1].get("exec_info") if records else None,
+            "snap_id": snap.snap_id if snap else None,
+            "element_count": len(snap.elements) if snap else None,
+            "snapshot_ttl": round(snap.ttl, 3) if snap else None,
+            "decide_elapsed": round(dec_total, 2) if dec_total is not None else None,
+            "remap": None,
+            "plan_budget": budget,
+            "wait": None,
+            "wait_total": round(sum((s.get("wait") or {}).get("waited", 0.0)
+                                    for s in records), 3) if records else 0.0,
             "elapsed": round(time.monotonic() - t0, 2),
         }
 

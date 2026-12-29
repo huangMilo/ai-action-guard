@@ -132,6 +132,7 @@ guard.execute(action, executor=lambda a: __import__("os").remove(a.primary_path(
 | `zones.py` | 敏感区域矩形库（P3 + P6-A）：窗口/任务栏/屏幕角落区域，命中即按区域语义抬级并要求二次确认；区域可带 `op_exempt` 白名单（标题栏带内只放行 focus/select 类切页操作） |
 | `killswitch.py` | 全局急停开关（P3）：热键注册 + `trip()` / `reset()`，人工复位前所有动作一律拒绝 |
 | `uia.py` | 结构化 GUI 动作层（A1 + P6-B）：`SnapshotCache` 元素树快照 + `ElementRef` 身份用 `(pid, RuntimeId)` 而非编号；`TtlPolicy` 按实测决策耗时自适应 TTL（默认 1.5～3s，决策后原地续期）；超预算或校验不过时 `remap_ref()` 重建快照并按身份重映射（`same`/`remapped`/`vanished`/`drift`/`invalid`）；身份命中后还要过**元素名二次核对**（`_names_match`：先削动态后缀再算字符级 Jaccard，容差 0.7，控件类型仍严格相等，`allow_name_drift=True` 可显式跳过；读数型名称另有 `_names_match_numeric` 通道，`allow_numeric_drift=True` 时启用）；`verify_ref()` 执行前复核编号与身份自洽；多步计划由 `parse_plan()`（`{"steps":[...]}`，上限 `MAX_PLAN_STEPS=5`，单步输出自动兼容为一步）与 `resolve_step_target()` / `resolve_step_decision()` 解析，后者对**首步之后禁用编号定位**（编号只对模型看到的那份旧快照有效） |
+| `plan_segment.py` | P2 上层任务切分：`parse_segment()` 只接受「≤4 步」或「done」两种段输出，其余一律判不合规并带原因重问；`segment_signature()` / `is_no_progress()` / `repeats_recent()` 用 `(op, 目标类型, 目标, 值)` 归一签名判原地打转（编号型目标不参与，编号跨段不稳定）；`segment_budget()` / `should_stop()` 管 6 段 / 12 步双上限；`segment_prompt()` / `render_progress()` 把已执行动作回灌给下一轮决策，只陈述事实不写「禁止重复」这类提示词约束 |
 | `backends/` | 真实后端通信层（P12）：只负责"和外部说话"，不做判定、不做执行。`llm.py` 是 llama.cpp / OpenAI 兼容 HTTP 客户端（多模态消息、图片 data URL、传输层与协议层错误分离、默认仅重试 1 次）；`ui_tars.py` 是真实 UI-TARS 决策器（截图 + 快照元素表 -> 提示词 -> `parse_model_output` -> `resolve_decision` -> `build_action`，`decide_safe` 遇后端不可用降级澄清不抛错）；`mcp_stdio.py` 是 MCP stdio JSON-RPC 2.0 客户端（`initialize`/`list_tools`/`call_tool`、超时与进程退出统一抛 `McpError`，服务端反向请求回 `-32601`） |
 | `mcp_map.py` | MCP 工具语义映射层（P1 接入层修复）：`action_for()` 把 MCP 工具调用翻译为 `Action`，但对**语义合并的写工具**（`ToolSemantics.WRITE`：新建/覆盖共用一个工具）强制要求传 `exists` 存在性探测回调——目标全不存在才映射 `CREATE`，任一存在或探测失败一律映射 `FILE_OVERWRITE`（MEDIUM + 覆盖前备份），漏传即抛 `MappingError` 拒绝执行；未登记工具严格模式抛 `UnknownToolError`，禁止按名猜类型；`DEFAULT_TOOL_SPECS` 预置真实 filesystem server 14 个工具，`register_tool()` 追加自定义 server，`validate_specs()` 自检"写工具被声明成 CREATE"等误配 |
 
@@ -216,6 +217,55 @@ bridge = UiaBridge(agent="uia-agent",
 **结论与用法**：7B 下按**每段 4 步**切分任务，不要指望单条 plan 走长链。断链主因是模型长程注意力衰减后复读上一步动作，不是护栏误判——护栏拦住重复写入属正确行为，不回退该判定。
 
 另一条已知特性：7B 约 1/10 步会把 `target` 写成元素名（`input` / `input框`）而不是编号，被 `resolve_decision` 判为非整数而转澄清。**2026-12-28 裁定维持现状**，不引入「名称唯一匹配」兜底，保住「非编号即澄清、绝不猜」原则。
+
+### 无人值守任务切分（run_segments）
+
+`run_plan` 要一次性拿到完整步骤序列，7B 在 4 步之后就开始复读上一步动作，于是长任务只能靠人工切段。`run_segments` 把切段交给机制：**每轮只向决策器要一段**（≤4 步）或 `{"done": true}`，段末强制重建元素树，把已执行动作原样回灌给下一轮。
+
+```python
+out = bridge.run_segments(
+    "打开设置把亮度调到一半再关掉窗口",
+    decider,                            # (task_text, table_text) -> {"steps":[...]} 或 {"done": true}
+    allow_real=False,                   # False = 演练，只判定不执行
+    max_segments=SEG_MAX_SEGMENTS,      # 6 段
+    step_limit=SEG_TOTAL_STEP_LIMIT,    # 12 步
+    segment_steps=SEG_MAX_STEPS,        # 4 步/段
+    decision_retries=SEG_DECISION_RETRIES,  # 不合规输出纠错重问 1 次
+)
+out["mode"]           # "segment"（plan_mode 仍为 True，与多步结果同构）
+out["stop"]           # done / step_failed / no_progress / segment_limit / step_limit / decision_error / intent_high / clarify
+out["segments_done"]  # 实际完成段数
+out["steps_done"]     # 实际执行成功步数
+out["failed_segment"], out["failed_step"]   # 终止位置（成功时为 None）
+out["steps"]          # 每步 trace，额外带 segment / seg_step / seg_total / step_total
+```
+
+**段契约只有两条**，其余一律判不合规：
+
+| 决策器输出 | 处理 |
+| --- | --- |
+| `{"steps": [1~4 步]}` | 执行这一段 |
+| `{"done": true}` | 认为目标已达成；**但全程零动作时声明完成一律拒绝**（那是"什么都没干就说做完了"） |
+| done 与 steps 并存 / 空 steps 又不 done / 超过 4 步 / 不是对象 | 不合规：带原因重问 1 次，再错按 `decision_error` 终止，绝不静默取一半执行 |
+
+**终止语义**：
+
+| `stop` | 触发条件 |
+| --- | --- |
+| `done` | 做过动作后决策器声明完成 |
+| `step_failed` | 段内任一步非 `executed`（DENY / 待确认 / 异常）→ 立即终止，后续段一条都不跑，已执行步骤不回滚并上报段号与步号 |
+| `no_progress` | 整段与上一段签名完全相同，或本段首步复读紧邻上一步 → 判原地打转，该段一步不执行 |
+| `segment_limit` / `step_limit` | 达到 6 段 / 12 步上限；**会使总步数超限的段整段不执行**，预算严格不超（不截断段，截断会破坏模型给的语义） |
+| `decision_error` | 连续两次没给出合规输出 |
+| `intent_high` / `clarify` | 任务意图判 HIGH 整链拒绝；任务描述歧义或目标多命中 |
+
+**三重防打转**（宁可停，不空转）：
+
+1. 整段签名比对：`segment_signature()` 把每步归一成 `(op, 目标类型, 目标, 值)`，整段相同即判上一段白跑；
+2. 段首步比对紧邻上一步：步数被压到 1 步时，段级签名抓不住"重复上一步"，这一层专门兜底；
+3. 编号型目标不参与比对：编号跨段不稳定，同编号不同控件不算复读，避免误杀正常任务；同目标但值不同（填 42 再填 43）也算进展。
+
+**段边界即权限边界**：每步仍独立 `Guard.execute()`，跨段不累积授权、不复用上一段结论；会话白名单按动作身份键（`gui:{pid}:{type}:{op}:{name}`）生效，与段号无关。段间强制 `table(force=True)`，不允许拿上一段的快照继续点；段内首步允许编号定位（快照是刚取的），第 2 步起真执行模式仍禁用编号。
 
 ### 敏感区域矩形库 + 点击前强制二次确认
 
@@ -513,7 +563,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 951 个用例全部通过）：
+`tests/` 覆盖（当前 1020 个用例全部通过）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
@@ -555,6 +605,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 - P1 接入层语义映射（`test_mcp_map.py`）：读/建/删/移/shell/GUI 基础映射与相对路径归一；写工具「已存在 -> `FILE_OVERWRITE`」「不存在 -> `CREATE`」「漏传探测 -> `MappingError`」「探测异常/None/无路径 -> 保守按覆盖」「多路径任一存在即按覆盖」；未登记工具严格模式 `UnknownToolError` 与非严格落 `OTHER`；映射表自检（写工具声明成 `CREATE`、缺 `path_args`、缺 `command_arg` 全部报错，`register_tool` 重复拒绝与 `override`）；Guard 联动（覆盖需确认且产 1 份备份、新建低危放行无备份、静态 `CREATE` 覆盖反向对照复现低危放行无备份、`.ssh/id_rsa` 仍被拒）
 
 - P13 删除链路补测（`test_p13_delete_chain.py`）：`recycle()` 的 `copy_only` 分支（文件/目录保留原路径、不存在返回 `None`）与「默认仍是 move」不回退；Guard 按 `delete_strategy` 选备份策略（`copy_backup` 时执行器拿到目标、真删成功、留 1 份内容正确的副本；默认 `move` 时目标已移走）；`execute()` 消费 `isError`（真值落 `fail` 审计、`executed=False`；`isError=False` 与执行器不返回值仍算成功）；`action_for()` 对删除语义打 `copy_backup` 且不误标读工具；删除仍属 HIGH、越界仍 deny、无备份目录时两种策略均不阻断；删除后校验（假删除判 `fail` + `still_exists`、真删判 `passed`、`verify_delete=False` 关闭、注入校验器 `True/False/None` 三态、校验器抛异常记 `skipped`、`path_space=remote` 跳过、非删除动作不写该字段）
+- P2 无人值守任务切分（`test_p14_plan_segment.py` + `test_p15_segments_exec.py`）：段解析只认「≤4 步」与「done」两形态（done 与 steps 并存、空 steps 不 done、超 4 步、非对象全判不合规且不截断）、零步声明完成拒绝、受控真值词归一（`"false"` 不判真）、签名归一区分编号型与名称型目标、整段复读与首步复读、编号型目标不判复读、同目标不同值算进展、段数/总步数双上限且总步数严格不超、进度渲染不含祈使提示词；`run_segments` 多段连续执行（段间重建快照、回灌已执行动作）、段内任一步 DENY/待确认即终止并上报段号步号、不合规输出带原因纠错一次再错即停、整段复读与紧邻复读不重跑、演练模式不调用执行器且允许编号、高危意图与目标多命中整链拒绝、段内第 2 步起编号定位终止
 
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
@@ -583,6 +634,7 @@ ai-action-guard/
 │   ├── zones.py            # 敏感区域矩形库
 │   ├── killswitch.py       # 急停开关
 │   ├── uia.py              # 结构化 GUI 动作层（元素身份 / TTL / 多步计划）
+│   ├── plan_segment.py     # P2 上层任务切分（段解析 / 预算 / 复读检测）
 │   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
 │   ├── mcp_map.py          # MCP 工具语义 -> ActionType 映射层（P1）
 │   ├── backends/           # 真实后端通信层（P12）
@@ -629,6 +681,9 @@ ai-action-guard/
 │   │   test_p11_uia_logic_gaps.py   # P11 uia 纯逻辑余下分支
 │   │   test_p12_backends.py      # P12 真实后端层（LLM / UI-TARS / MCP）
 │   │   test_p13_delete_chain.py  # P13 删除链路：回收站副本策略 + isError 落账 + 删除后校验
+│   │   test_p14_plan_segment.py  # P2 切分纯逻辑（段解析 / 预算 / 复读）
+│   │   test_p15_segments_exec.py # P2 段编排控制流（切段 / 纠错 / 防打转）
+│   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
 │   └── test_guard.py    # 端到端
 ├── reports/                   # 真机标定与评测报告（正式留档，与 temp/ 同源）
@@ -638,6 +693,7 @@ ai-action-guard/
 │   ├── p1_delete_live.md                # P1 删除链路实盘报告（回收站副本 + isError + 删除后校验）
 │   ├── p2_multi_step_live.md            # P2 多步 plan 联调
 │   └── p2_unattended_longchain_live.md  # P2 无人值守长链
+│   ├── p2_unattended_segment.md          # P2 无人值守任务切分（run_segments）
 ├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）
 ├── .gitignore
 ├── LICENSE                    # MIT
