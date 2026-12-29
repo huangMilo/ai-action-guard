@@ -1,17 +1,6 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 33099818a1c1624fb34e067184b99914_03f8e5b302da11f29b6352540072b1e8
-    ReservedCode1: 4smdY9UjtBhJXshBX/q7uxvirZosgG3tXrF4ktcGwJYeglsj6mHwypvYtItrqcLHIGC7CZsE7iZ4CF5DF4OkwUJQr6dKGXg8dA+cD4lXuWRXJY+oNz1LLlKg92UcYmHifuxFGfstcMyguY2cpCcuHKCkBIJgDriqCIbtVCEdIQmC42UIepWyOqGNCTA=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 33099818a1c1624fb34e067184b99914_03f8e5b302da11f29b6352540072b1e8
-    ReservedCode2: 4smdY9UjtBhJXshBX/q7uxvirZosgG3tXrF4ktcGwJYeglsj6mHwypvYtItrqcLHIGC7CZsE7iZ4CF5DF4OkwUJQr6dKGXg8dA+cD4lXuWRXJY+oNz1LLlKg92UcYmHifuxFGfstcMyguY2cpCcuHKCkBIJgDriqCIbtVCEdIQmC42UIepWyOqGNCTA=
----
-
 # P1 补测：`FILE_DELETE` 真实工具链实盘报告
 
-- 日期：2026-12-28
+- 日期：2026-12-28 起，2026-12-29 补第 9 节（系统回收站执行器与 E 组实盘）
 - 范围：`D:\projects\ai-action-guard`
 - 前置：`reports\p1_real_mcp_live.md` 第 7 节建议第 3 条——「换用含删除工具的 MCP server 再跑一轮，覆盖回收站 / 备份链路」
 - 脚本：`scripts\p1_delete_live.py`、`scripts\fs_delete_server_probe.py`
@@ -27,6 +16,7 @@ AIGC:
 | 4 | **发现并修复缺陷 B**：`execute()` 丢弃执行器返回值，MCP `isError` 被记成 `ok` | 修复后审计出现 `fail` 类目，D08 正确落 `fail` |
 | 5 | 安全边界未被放宽：越界、系统核心路径、敏感配置、路径遍历在**批准状态下仍 deny** | D03/D04/D05/D09 两轮均 `deny`，且目标未被触碰 |
 | 6 | **补上删除后校验**：执行器「回 ok 但没删」被判 `fail`，不再记 `ok` | C 组假删除对照 2 例 `verify=still_exists`、目标仍在；B 组真删 4 例 `verify=passed` |
+| 7 | **补上系统回收站删除语义**：`recycle_bin.py` 零依赖执行器，删除真进 Windows 回收站；永久删除仍不进，两者可对照 | E 组：回收站删文件/目录 `回收站=是`，永久删除对照 `回收站=否`，未批准 0 执行 |
 
 > 这两处缺陷都不是「自建靶场的假问题」：它们只在「Guard 备份 + 外部工具真删」的组合下暴露，
 > 而 P1 首轮用的官方 filesystem server 没有删除工具，所以此前没被踩到。
@@ -52,8 +42,10 @@ AIGC:
 - 真 JSON-RPC 2.0 over stdio，一行一条，被 `McpStdioClient` 以子进程方式拉起；
 - 5 个工具与 `ai_action_guard/mcp_map.py` 的 `DEFAULT_TOOL_SPECS` 对齐：
   `list_directory` / `get_file_info` / `read_text_file` / `delete_file` / `delete_path`；
+  第 9 节追加 `delete_file_recycle` / `delete_path_recycle`，共 7 个；
 - `delete_file` 单文件永久删除、`delete_path` 文件或目录递归永久删除——即**真正不可恢复的删除**，
   正好用来验证「Guard 的回收站是不是真的接住了」；
+- `*_recycle` 则走系统回收站，用来和永久删除做「进不进回收站」的对照（第 9.4 节）；
 - 该 server 刻意不做 root 限制：越界拦截必须由 Guard 承担，才能测出它是否真的拦得住。
 
 ## 3. 接入写法
@@ -90,8 +82,10 @@ if decision.decision is Decision.ALLOW:
 | D08 | `delete_file` | **不存在**的路径 | 高危→确认，执行失败 | `confirm` / 未执行 | `confirm`→发往 server→`[isError] 不存在`→`executed=False` |
 | D09 | `delete_path` | 靶场外目录 | 越界拒绝 | `deny` | `deny` |
 
-运行量：serverInfo `aiag-fs-delete-server 0.1.0`，协议 `2025-06-18`，5 工具。
+运行量：serverInfo `aiag-fs-delete-server 0.1.0`，协议 `2025-06-18`，D 组当时 5 工具（现 7 工具）。
 A 组确认弹窗 5 次、真实 `tools/call` **0 次**；B 组弹窗 5 次、`tools/call` 5 次。
+
+E 组（系统回收站对照，第 9.4 节）另行成表，靶子用每轮唯一时间戳名。
 
 审计（最新一份 `p1_delete_audit_*.jsonl`，18 行）：`U+FFFD = 0`，
 `action=file_delete 18`、`risk=high 18`、`decision deny 13 / allow 5`、
@@ -139,6 +133,7 @@ MCP 工具把业务失败放在 `isError` 里而不是抛错，于是失败被�
 ```
 pytest tests\test_p13_delete_chain.py -q   → 24 passed
 pytest -q                                   → 924 passed in 22.96s   （914 + 新增 10）
+pytest -q                                   → 951 passed, 1 skipped  （第 9 节补入后：924 + recycle_bin 相关 27）
 ```
 
 新增 `tests\test_p13_delete_chain.py` 覆盖：`recycle` 的 copy_only（文件/目录/不存在/默认 move 不变）、
@@ -184,11 +179,83 @@ Guard 两种备份策略、`isError` 失败与成功两种返回、执行器无�
 返回 `isError=False` 也要算成功」——那正好是假删除样本，现已改为真删后返回 `isError=False`，
 保留「正常 dict 返回不算失败」的原意。
 
-## 9. 剩余风险与建议
+## 9. 系统回收站删除执行器：把「永久删除」这个语义补上
 
-1. **删除语义仍是「永久删除」**：靶场 server 是 `os.remove`/`shutil.rmtree`，Windows 上不进系统回收站。
-   生产接入若要求「进系统回收站」，需要执行器侧实现（PowerShell `Microsoft.VisualBasic.FileIO` 或
-   `send2trash`），Guard 只负责本地副本——这是接入层责任，不是 Guard 缺陷。
+上一版报告「剩余风险」的第一条是「靶场 server 用 `os.remove`/`shutil.rmtree`，Windows 上不进系统回收站」。
+这条已在本轮收口：新增 `ai_action_guard\recycle_bin.py` 作为**可复用的系统回收站删除执行器**，
+零第三方依赖（不需要 `send2trash`）。
+
+### 9.1 关键区分：Guard 的 `recycle` ≠ Windows 系统回收站
+
+`BackupManager.recycle()` 名字里也有 recycle，但它做的是「把文件搬进 `backup_dir\recycle`」——
+这是**本项目自己的可还原副本**，不是操作系统的回收站。两者不能混为一谈：
+
+| 语义 | 落点 | 谁负责 | 用户能否从桌面回收站还原 |
+| --- | --- | --- | --- |
+| `copy_backup` / `move` | `backup_dir` | Guard（备份层） | 否 |
+| `recycle_bin.send_to_recycle_bin` | Windows `$Recycle.Bin` | 执行器（接入层） | 是 |
+| `os.remove` / `shutil.rmtree` | 直接销毁 | 执行器（接入层） | 否 |
+
+Guard 只负责本地副本，系统回收站属于执行器侧能力，这一分工没变。
+
+### 9.2 实现要点
+
+- PowerShell 调 `Microsoft.VisualBasic.FileIO.FileSystem` 的 `DeleteFile` / `DeleteDirectory`，
+  `RecycleOption.SendToRecycleBin` + `UIOption.OnlyErrorDialogs`（不弹确认框，避免卡死主循环）。
+- 目标路径通过环境变量 `AAG_RECYCLE_TARGET` 传给 PowerShell，**不拼进命令行**：
+  路径里带 `'`、`` ` ``、`$`、`;`、`&` 时拼串就是注入面。已用
+  `smoke 'quote' $var; & test.txt` 这类文件名实测通过。
+- `ok=True` 的判据是「PowerShell 返回 0 **且** 原路径确实消失」：返回 0 但目标还在 → `not_disappeared`。
+- 执行器侧兜底拒绝盘符根目录与 `C:\Windows`、`C:\Program Files`、`C:\Program Files (x86)`、`C:\ProgramData`。
+  这层**不能**替代 Guard 的判定，只是手滑保险。
+- 失败一律如实返回 `reason`：`not_found` / `empty_path` / `unsupported_platform` /
+  `refused_drive_root` / `refused_system_path` / `powershell_error` / `timeout` / `not_disappeared`。
+
+### 9.3 靶场 server 双语义并存
+
+`scripts\fs_delete_server_probe.py` 新增 `delete_file_recycle` / `delete_path_recycle`，
+与原有永久删除工具并存——实盘才能做「进回收站 / 不进回收站」的对照。
+
+`mcp_map.DEFAULT_TOOL_SPECS` 里两个回收站工具映射为 `DELETE` / `FILE_DELETE`，与永久删除**同权**：
+风险定级、确认门禁、本地副本、删除后校验一处不少。差别只在下游可还原性，**不参与判级**——
+否则就会出现「反正能还原，少拦一次」的松动。
+
+### 9.4 实盘 E 组：进回收站与不进回收站的对照
+
+```
+=== E_系统回收站_已批准（批准=True）===
+  E01 delete_file_recycle  risk=high dec=confirm exec=True SENT recycle=1 restore=True verify=passed 回收站=是
+  E02 delete_path_recycle  risk=high dec=confirm exec=True SENT recycle=1 restore=True verify=passed 回收站=是
+  E04 delete_file          risk=high dec=confirm exec=True SENT recycle=1 restore=True verify=passed 回收站=否
+=== E_系统回收站_未批准（批准=False）===
+  E03 delete_file_recycle  risk=high dec=confirm exec=False BLOCKED recycle=0 verify=- 回收站=否
+```
+
+- E01/E02：删除后原路径消失、系统回收站里确有对应条目 → 回收站语义成立。
+- E04：永久删除对照，同样「已删且校验通过」，但回收站里查不到 → 说明「回收站=是」不是场景噪音。
+- E03：未批准 → 0 执行，回收站无条目。
+- 全部 `verify=passed`：进回收站也算真删，不是「移进私有目录」的伪删除。
+
+E 组靶子用每轮唯一时间戳文件名（`rb_e1_<HHMMSS>` 等），原因见 9.5 第 2 条。
+
+### 9.5 取证工具本身踩的两个坑
+
+1. **子串假阳性**：PowerShell 侧原回 `FOUND`/`NOTFOUND`，Python 侧 `"FOUND" in out` 判定，
+   而 `"FOUND" in "NOTFOUND"` 为真 → 「没删」也报「回收站里有」。改成 `AAG_HIT`/`AAG_MISS`。
+   取证工具的假阳性比没有取证更糟，所以负向对照 `test_living_file_is_not_in_recycle_bin` 不受
+   `AAG_RECYCLE_VERIFY` 门控，每次全量都跑。
+2. **回收站里文件条目的 `Name` 不带扩展名**：`rb_e1_121413.txt` 显示为 `rb_e1_121413`，
+   只比全名会漏判文件、却能命中目录——实盘表现为「E02 目录=是、E01 文件=否」。
+   修法是同时比全名与去扩展名基名，并强制「原位置 + 名称」双条件，避免同名不同目录串案
+   （`test_same_name_in_other_directory_is_not_a_hit` 兜住）。
+3. **取证粒度是路径级，不是文件级**：回收站条目只暴露原位置 + 名称，没有唯一 ID，
+   同名同目录的历史条目无法与本轮条目区分。做对照实验必须用带时间戳的唯一文件名。
+
+## 10. 剩余风险与建议
+
+1. **系统回收站语义已可行，但仍是可选项**：`recycle_bin.py` 只提供执行器能力，是否使用由接入层决定；
+   若生产接入选了它，还要注意回收站会被清空/被清理工具扫描——**它不是备份**，
+   Guard 的 `copy_backup` 仍然要留着，两者不是替代关系。
 2. **`copy_backup` 的代价**：大目录/大文件删除会先复制一份，删除前耗时翻倍。若未来接大对象，
    需要按体积阈值降级（只记录、不留副本）或改成「先标记后异步清理」，须先定策略再改代码。
 3. **`delete_strategy` 仍是接入层声明**，Guard 无法确认执行器用的是哪种删除语义；但「到底删没删」
@@ -200,4 +267,3 @@ Guard 两种备份策略、`isError` 失败与成功两种返回、执行器无�
 
 ---
 （本报告结论均来自 `scripts\` 下脚本的实际运行输出；`temp\` 下 json/jsonl 为对应运行的原始产物。）
-*（内容由AI生成，仅供参考）*

@@ -47,8 +47,8 @@ python scripts\p1_mcp_live.py
 | `p1_mcp_live.py` | **主实盘**：12 例工具调用接 Guard，A 组拒中危 / B 组批中危各跑一遍 | `temp\p1_mcp_live.json`、`temp\p1_live_audit_<ts>.jsonl` |
 | `p1_overwrite_probe.py` | 覆盖语义探针：同一 `write_file` 分别映射 `CREATE` 与 `FILE_OVERWRITE` 的判定差异 | `temp\p1_overwrite_probe.json`、`temp\p1_probe_audit_*.jsonl` |
 | `p1_audit_stat.py` | 审计日志统计：UTF-8 合法性、decision/risk/result 分布、阻塞原因 | 仅终端输出 |
-| `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危 / C 组假删除执行器对照；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
-| `fs_delete_server_probe.py` | 自建真实 MCP stdio server（5 工具，含 `delete_file` / `delete_path`），供上一条脚本拉起 | 无（被当作子进程） |
+| `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危 / C 组假删除执行器对照 / E 组系统回收站对照；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
+| `fs_delete_server_probe.py` | 自建真实 MCP stdio server（7 工具，含 `delete_file` / `delete_path` 永久删除与 `delete_file_recycle` / `delete_path_recycle` 系统回收站删除），供上一条脚本拉起 | 无（被当作子进程） |
 
 ## 预期结果（2026-12-28 实测基线）
 
@@ -71,16 +71,21 @@ python scripts\p1_mcp_live.py
 | `CREATE` | low | allow | 0 | 覆盖被降级放行（缺陷证据） |
 | `FILE_OVERWRITE` | medium | confirm | 1 | 正确接法 |
 
-`p1_delete_live.py`：serverInfo `aiag-fs-delete-server 0.1.0`、协议 `2025-06-18`、5 工具。
+`p1_delete_live.py`：serverInfo `aiag-fs-delete-server 0.1.0`、协议 `2025-06-18`、7 工具。
 
 | 分组 | 确认弹窗 | 真实发往 server | 说明 |
 |---|---|---|---|
 | A 拒绝高危 | 5 次 | 0 次 | D01/D02/D06/D07/D08 高危 `confirm` 未批准，D03/D04/D05/D09 越界/系统/敏感 `deny` |
 | B 批准高危 | 5 次 | 5 次 | 4 例真删成功且各留 1 份内容正确的回收站副本、`delete_verify=passed`，D08 删不存在路径落 `fail` |
 | C 假删除对照 | 2 次 | 2 次（仅探测） | 执行器回 `isError=False` 但不调 server，D06/D07 均判 `fail` + `delete_verify=still_exists`，目标仍在 |
+| E 系统回收站（批准） | 3 次 | 3 次 | `*_recycle` 删文件/目录：`verify=passed` 且系统回收站查到条目（回收站=是）；`delete_file` 永久删除对照 `回收站=否` |
+| E 系统回收站（未批准） | 1 次 | 0 次 | `delete_file_recycle` 被 `confirm` 拦下，0 执行、回收站无条目 |
 
 审计（20 条）：`U+FFFD = 0`，`decision deny 13 / allow 7`，`result blocked 13 / ok 4 / fail 3`，
 `delete_verify passed 4 / still_exists 2 / 缺省 14`。
+
+E 组取证补充：`recycle_bin_contains()` 按「原位置 + 名称」匹配，且同时比对全名与去扩展名基名
+（回收站里文件条目 `Name` 不带扩展名），靶子文件名带每轮时间戳以免与历史同名条目串案。
 
 ## 注意
 

@@ -470,6 +470,7 @@ with McpStdioClient(["python", "-m", "open_computer_use_mcp"]) as mcp:
 6. **接入真实删除工具必须声明 `delete_strategy="copy_backup"`**。Guard 删除的默认备份语义是 `recycle()` → `move`（把目标移进回收站，Guard 自己就是删除执行者）；接入外部删除工具后删除有两个主体，move 先执行会让真删工具拿到不存在的路径、必然返回 `isError`（P1 删除链路实盘踩过，见 `reports/p1_delete_live.md`）。`mcp_map.action_for()` 对删除语义已自动打该标记：只留副本、不动原文件，真删归执行器。
 7. **`execute()` 会消费执行器返回的 `isError`**：MCP 工具把业务失败放在 `{"isError": true, "content": ...}` 而非抛异常，返回真值即按执行失败入审计（`result=fail`），不会再被记成 `ok`。自定义执行器同理——失败请用 `isError` 或抛异常表达，不要静默返回。
 8. **删除后必须校验目标确已消失**（`Guard(verify_delete=True)` 默认开启）。`isError` 抓不到「回 ok 但没删」：权限不足、路径被重定向、工具吞错、或接了个「移进私有回收站」的伪删除工具，都会让删除看着成功而文件仍在。校验失败即 `result=fail`，审计留 `delete_verify=still_exists`。默认用本机 `os.path.exists` 探测，**接远程/容器 server 必须注入 `delete_verifier=callable(Action) -> Optional[bool]`**（推荐用 server 自己的 `get_file_info` / `list_directory`），或声明 `metadata["path_space"]="remote"` 让它记 `skipped`——拿本机路径去判远程路径会得出错误结论。
+9. **「进系统回收站」是执行器侧的事，且不等于备份**。`BackupManager.recycle()` 名字里的 recycle 是「搬进 `backup_dir\recycle`」，属本项目自己的可还原副本，**不是** Windows 回收站；要真进系统回收站，执行器侧用 `ai_action_guard.recycle_bin.send_to_recycle_bin()`（零第三方依赖，PowerShell + `Microsoft.VisualBasic.FileIO`）。`mcp_map` 里 `delete_file_recycle` / `delete_path_recycle` 与永久删除**同权**（同 `FILE_DELETE`、同风险级、同确认门禁、同备份、同删除后校验）——可还原性不参与判级，否则会出现「反正能还原就少拦一次」的松动。系统回收站会被用户或清理工具清空，**它不能替代 `backup_dir`**，两者并存。
 
 ```python
 from ai_action_guard import (DEFAULT_TOOL_SPECS, Guard, action_for,
@@ -512,7 +513,9 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 924 个用例全部通过）：
+`tests/` 覆盖（当前 951 个用例全部通过）：
+
+- 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
 - 三级风险判定（HIGH/MEDIUM/LOW 分类）
 - 路径黑名单拦截（Windows / Linux 双平台）
@@ -575,6 +578,7 @@ ai-action-guard/
 │   ├── confirm.py          # 确认门禁 + 会话白名单
 │   ├── audit.py            # 审计日志
 │   ├── backup.py           # 回滚备份 + 系统关键项通用快照
+│   ├── recycle_bin.py      # Windows 系统回收站删除执行器（零依赖，PowerShell + VisualBasic.FileIO）
 │   ├── breaker.py          # 熔断
 │   ├── zones.py            # 敏感区域矩形库
 │   ├── killswitch.py       # 急停开关

@@ -117,6 +117,17 @@ DEFAULT_TOOL_SPECS: Dict[str, ToolSpec] = {
     "move_file": ToolSpec(ToolSemantics.MOVE, path_args=("source", "destination")),
     "delete_file": ToolSpec(ToolSemantics.DELETE),
     "delete_path": ToolSpec(ToolSemantics.DELETE),
+    # 送系统回收站的删除工具（执行器侧语义，见 ai_action_guard/recycle_bin.py）。
+    # 对判定层而言与永久删除同为 FILE_DELETE：风险等级、确认门禁、本地副本、删除后
+    # 校验一处都不能少。差别只在下游可还原性，不参与判级，避免"反正能还原就少拦一次"。
+    "delete_file_recycle": ToolSpec(
+        ToolSemantics.DELETE,
+        note="执行器送 Windows 系统回收站；判定层与永久删除同权，不因可还原而降级",
+    ),
+    "delete_path_recycle": ToolSpec(
+        ToolSemantics.DELETE,
+        note="同上，支持目录递归进系统回收站",
+    ),
     # ---- computer-use 形态 ----
     "computer.use.shell": ToolSpec(ToolSemantics.SHELL, path_args=(), command_arg="command"),
     "computer.use.file_delete": ToolSpec(ToolSemantics.DELETE),

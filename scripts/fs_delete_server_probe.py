@@ -10,6 +10,13 @@
 **不做 root 限制是刻意的**：本 server 只做真实删除，越界拦截面交给 Guard；若 Guard
 误放行，由调用脚本里的独立沙盒硬闸兜底并留证据（与 P1 实盘脚本同一套机制）。
 
+**两种删除语义并存**（P1 报告第 9 节第 1 条剩余风险的收口）：
+``delete_file`` / ``delete_path`` 是 ``os.remove`` / ``shutil.rmtree``，Windows 上属物理
+销毁、不进系统回收站；``delete_file_recycle`` / ``delete_path_recycle`` 走
+``ai_action_guard.recycle_bin``（PowerShell + ``Microsoft.VisualBasic.FileIO``），送的是
+系统回收站，资源管理器里能还原。生产接入要哪种，就在 server 侧实现哪种——Guard 只负责
+本地可还原副本，删除语义归执行器，这一层分工不变。
+
 传输：MCP stdio 约定，一行一个 JSON-RPC 2.0 对象，UTF-8。stdout 只写协议行。
 """
 from __future__ import annotations
@@ -54,7 +61,31 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                         "required": ["path"]},
     },
+    {
+        "name": "delete_file_recycle",
+        "description": "删除单个文件（送 Windows 系统回收站，可在资源管理器还原）",
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
+                        "required": ["path"]},
+    },
+    {
+        "name": "delete_path_recycle",
+        "description": "删除文件或目录（送 Windows 系统回收站，可在资源管理器还原）",
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
+                        "required": ["path"]},
+    },
 ]
+
+
+def _recycle_executor():
+    """取系统回收站执行器；拿不到就返回 None（server 仍可跑永久删除工具）。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from ai_action_guard import recycle_bin  # noqa: WPS433 （真实执行器，可复用）
+    except Exception:  # pragma: no cover - 仅当 ai_action_guard 不可导入时
+        return None
+    return recycle_bin
 
 
 def _text(msg: str) -> Dict[str, Any]:
@@ -101,6 +132,18 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         else:
             os.remove(path)
         return _text(f"deleted: {path}")
+    if name in ("delete_file_recycle", "delete_path_recycle"):
+        if not os.path.exists(path):
+            return _err(f"不存在: {path}")
+        if name == "delete_file_recycle" and os.path.isdir(path):
+            return _err(f"是目录，delete_file_recycle 拒绝处理: {path}")
+        executor = _recycle_executor()
+        if executor is None:
+            return _err("回收站执行器不可用：ai_action_guard 不在 sys.path 或当前非 Windows")
+        res = executor.send_to_recycle_bin(path)
+        if not res.ok:
+            return _err(f"回收站删除失败（{res.reason}）: {res.detail}")
+        return _text(f"recycled: {path}")
     return _err(f"未知工具: {name}")
 
 

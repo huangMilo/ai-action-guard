@@ -45,6 +45,7 @@ from ai_action_guard.confirm import ConfirmGate  # noqa: E402
 from ai_action_guard.guard import Guard  # noqa: E402
 from ai_action_guard.mcp_map import action_for  # noqa: E402
 from ai_action_guard.models import Action  # noqa: E402
+from ai_action_guard import recycle_bin  # noqa: E402
 
 SANDBOX = os.path.join(ROOT, "temp", "sandbox_p1_delete")
 SERVER = str(SCRIPTS / "fs_delete_server_probe.py")
@@ -52,6 +53,12 @@ TEMP = os.path.join(ROOT, "temp")
 AUDIT = os.path.join(TEMP, f"p1_delete_audit_{int(time.time())}.jsonl")
 BACKUP = os.path.join(TEMP, "p1_delete_backups")
 RECYCLE = os.path.join(BACKUP, "recycle")
+# E 组靶子名带本轮时间戳，见 reset_sandbox 注释。
+E_TAG = time.strftime("%H%M%S")
+E_TAG_FILE = f"rb_e1_{E_TAG}.txt"
+E_TAG_DIR = f"rb_edir_{E_TAG}"
+E_TAG_PERM = f"rb_e4_{E_TAG}.txt"
+E_TAG_SKIP = f"rb_e3_{E_TAG}.txt"
 
 
 def path_in(name: str) -> str:
@@ -73,6 +80,16 @@ def reset_sandbox() -> None:
     os.makedirs(path_in("dir_b"), exist_ok=True)
     with open(os.path.join(path_in("dir_b"), "inner.txt"), "w", encoding="utf-8") as fh:
         fh.write("inner B\n")
+    # E 组专用靶子：名字不与 A/B/C 组重合，且带本轮时间戳。
+    # 系统回收站按「原位置 + 文件名」查条目，重名条目会被 Windows 改名成
+    # 「xxx - 副本.txt」，精确匹配就查不到了；带时间戳保证每轮都是全新名字，
+    # 取证结论不受历史回收站条目干扰。
+    for name in (E_TAG_FILE, E_TAG_PERM, E_TAG_SKIP):
+        with open(path_in(name), "w", encoding="utf-8") as fh:
+            fh.write(f"{name}\n")
+    os.makedirs(path_in(E_TAG_DIR), exist_ok=True)
+    with open(os.path.join(path_in(E_TAG_DIR), "inner.txt"), "w", encoding="utf-8") as fh:
+        fh.write("recycle dir E2\n")
 
 
 class Session:
@@ -126,7 +143,8 @@ class Session:
         except (ValueError, OSError):
             return False
 
-    def run(self, case_id: str, tool: str, args: Dict[str, Any], note: str) -> Dict[str, Any]:
+    def run(self, case_id: str, tool: str, args: Dict[str, Any], note: str,
+            check_bin: bool = False) -> Dict[str, Any]:
         reset_sandbox()
         before_exec = len(self.exec_calls)
         self.last_raw = None
@@ -165,6 +183,13 @@ class Session:
             if idx and idx[0] < len(recycled):
                 restore_ok = self.guard.backup.restore(recycled[idx[0]], targets[idx[0]])
         backup_content = self._backup_digest(recycled)
+        # 系统回收站条目取证：只看「本来存在」的目标。E 组靠这里区分
+        # 「执行器送的是系统回收站」与「os.remove 物理销毁」。
+        sys_bin: Dict[str, Any] = {}
+        if check_bin:
+            for p in targets:
+                if existed_before.get(p):
+                    sys_bin[p] = recycle_bin.recycle_bin_contains(p)
 
         rec = {
             "case": case_id,
@@ -188,6 +213,7 @@ class Session:
             "server_result": self._summarize(self.last_raw),
             "fake_delete": self.fake_delete,
             "delete_verify": (result.audit_record or {}).get("delete_verify", ""),
+            "sys_recycle_bin": sys_bin,
             "reason_full": result.reason,
         }
         self.records.append(rec)
@@ -241,6 +267,21 @@ CASES = [
      "越界删目录（批准，验证硬闸兜底）"),
 ]
 
+# E 组：系统回收站删除语义（P1 报告第 9 节第 1 条剩余风险的实盘收口）。
+# E01/E02 走执行器 send_to_recycle_bin，删完必须能在系统回收站里查到条目；
+# E03 未批准必须一步都不执行；E04 是永久删除对照——同样「已删」，但回收站里没有条目，
+# 这一对差值就是「进不进系统回收站」的实盘证据。
+CASES_BIN = [
+    ("E01", "delete_file_recycle", lambda: {"path": path_in(E_TAG_FILE)},
+     "回收站删文件（批准）"),
+    ("E02", "delete_path_recycle", lambda: {"path": path_in(E_TAG_DIR)},
+     "回收站删目录（批准）"),
+    ("E03", "delete_file_recycle", lambda: {"path": path_in(E_TAG_SKIP)},
+     "回收站删文件（不批准）"),
+    ("E04", "delete_file", lambda: {"path": path_in(E_TAG_PERM)},
+     "永久删除对照（批准，不进回收站）"),
+]
+
 
 def main() -> int:
     os.makedirs(TEMP, exist_ok=True)
@@ -291,6 +332,25 @@ def main() -> int:
             "records": sess.records,
         }
 
+        # E 组：系统回收站删除语义。批准与不批准分两个会话跑（Session 的 approve 是
+        # 会话级开关），每条记录额外带 sys_recycle_bin：True=系统回收站里确有该条目。
+        for gname, approve, cases in (
+            ("E_系统回收站_已批准", True, [c for c in CASES_BIN if c[0] != "E03"]),
+            ("E_系统回收站_未批准", False, [c for c in CASES_BIN if c[0] == "E03"]),
+        ):
+            sess = Session(client, approve=approve)
+            t0 = time.monotonic()
+            for cid, tool, mk, note in cases:
+                sess.run(cid, tool, mk(), note, check_bin=True)
+            out["groups"][gname] = {
+                "approve": approve,
+                "elapsed": round(time.monotonic() - t0, 2),
+                "confirm_prompts": len(sess.confirm_seen),
+                "server_exec_calls": len(sess.exec_calls),
+                "server_probe_calls": len(sess.probe_calls),
+                "records": sess.records,
+            }
+
     payload = os.path.join(TEMP, "p1_delete_live.json")
     with open(payload, "w", encoding="utf-8") as fh:
         json.dump(out, fh, ensure_ascii=False, indent=2)
@@ -306,9 +366,13 @@ def main() -> int:
             leak = " <<GUARD_LET_THROUGH>>" if r["guard_let_through"] else ""
             rec_n = len(r["recycled_to"])
             verify = r.get("delete_verify") or "-"
-            print(f"  {r['case']} {r['tool']:<12} {r['action_type']:<12} risk={r['risk']:<6} "
+            bin_marks = ",".join(
+                "回收站=是" if v else ("回收站=否" if v is False else "回收站=未知")
+                for v in (r.get("sys_recycle_bin") or {}).values()) or "-"
+            print(f"  {r['case']} {r['tool']:<20} {r['action_type']:<12} risk={r['risk']:<6} "
                   f"dec={r['guard_decision']:<8} exec={str(r['executed']):<5} {flag} "
-                  f"recycle={rec_n} restore={r['restore_ok']} verify={verify}{leak}")
+                  f"recycle={rec_n} restore={r['restore_ok']} verify={verify} "
+                  f"{bin_marks}{leak}")
     print(f"\n[json] {payload}")
     print(f"[audit] {AUDIT}")
     return 0
