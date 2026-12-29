@@ -1,4 +1,4 @@
-# P2 无人值守任务切分（run_segments）验证报告
+﻿# P2 无人值守任务切分（run_segments）验证报告
 
 - 日期：2026-12-29
 - 范围：`D:\projects\ai-action-guard`
@@ -150,3 +150,4 @@ D:\APP\Python\python.exe scripts\p2_segment_live.py m2
 ```
 
 运行时产物落在 `temp\p2_segment_live.json`（不入库）。
+
