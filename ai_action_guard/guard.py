@@ -17,7 +17,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .audit import AuditLogger
 from .backup import BackupManager
@@ -26,6 +27,7 @@ from .confirm import HIGH_ORIGINS, ConfirmGate, SessionAllowlist
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
 from .risk import decide_risk, risk_name, security_downgrade_in, script_exfil_detail
+from .token import TokenPolicy, TokenStore, approval_blockers
 from .wildcard import expand_pattern, has_wildcard_or_var
 
 # 与路径相关的动作类型（需要做路径保护检查）
@@ -154,6 +156,9 @@ class Guard:
         max_session_approvals: int = 50,
         verify_delete: bool = True,
         delete_verifier: Optional[Callable[[Action], Optional[bool]]] = None,
+        token_policy: Optional[TokenPolicy] = None,
+        token_store: Optional[TokenStore] = None,
+        token_mode: str = "lease",
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -180,6 +185,137 @@ class Guard:
         # 不一致，本机 os.path.exists 判不了）。返回 True=确认已删、
         # False=仍在（假删除）、None=无法判断（跳过，不误判）。
         self.delete_verifier = delete_verifier
+        # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
+        # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
+        # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
+        # 传 TokenPolicy(enabled=True) 开启。
+        self.token_mode = token_mode
+        # 会话标识：签发与消费必须读同一个字段，否则令牌要么永远命中不了（签发
+        # 用一个、消费用另一个），要么变成跨会话通行证。
+        self._session_id = uuid.uuid4().hex
+        self._revoked_reasons: set = set()
+        self._closed = False
+        self.token_store = self._make_token_store(token_policy, token_store)
+
+    # ---------- 令牌库装配 ----------
+
+    def _make_token_store(self, policy: Optional[TokenPolicy],
+                          store: Optional[TokenStore]) -> Optional[TokenStore]:
+        """装配令牌库并把事件接进审计。
+
+        外部传入的 store 原样使用（P19 报表 / 测试注入 FakeClock 的场景），但
+        它自带的 ``on_event`` 必须保留——直接覆盖会静默吃掉调用方的回调，改成
+        链式：先写审计，再转给原回调。
+        """
+        if store is None and policy is None:
+            return None
+        if store is None:
+            store = TokenStore(policy=policy)
+        self._chain_token_events(store)
+        return store
+
+    def _chain_token_events(self, store: TokenStore) -> None:
+        prev = store.on_event
+
+        def _sink(rec: Dict[str, Any]) -> None:
+            try:
+                self._audit_token_event(rec)
+            finally:
+                if prev is not None:
+                    prev(rec)
+
+        store.on_event = _sink
+
+    def _audit_token_event(self, rec: Dict[str, Any]) -> None:
+        """把令牌事件写成审计行（B4）。
+
+        P16 的令牌事件是"瘦记录"（只有 token_id / scope / mode 等），而审计统计
+        脚本按 ``risk`` / ``result`` / ``action_type`` / ``target`` 分桶，直接把这些
+        记录混进 JSONL 会产生一堆 None 桶并稀释 ``blocked_ratio``。这里在写盘前
+        做一次适配：补齐统计键，并保留 ``event`` 字段作为"这是令牌事件"的标记，
+        让统计脚本可以显式过滤。
+        """
+        if self.audit is None:
+            return
+        event = str(rec.get("event") or "token")
+        scope = str(rec.get("scope") or "")
+        token_id = str(rec.get("token_id") or "")
+        action_type = str(rec.get("action_type") or "")
+        if not action_type:
+            # 作用域前缀就是动作类型（gui: / file_delete: / shell:norm: ...）；
+            # 取不到就落 unknown，不猜。
+            action_type = scope.split(":", 1)[0] if scope else "unknown"
+        reason = str(rec.get("reason") or "")
+        if not reason:
+            if event == "token_issued":
+                reason = (f"签发令牌（mode={rec.get('mode')}, "
+                          f"max_uses={rec.get('max_uses')}, ttl={rec.get('ttl')}）")
+            elif event == "token_consumed":
+                reason = (f"令牌命中（uses={rec.get('uses')}, "
+                          f"剩余 {rec.get('uses_left')} 次）")
+            elif event == "token_revoked":
+                reason = "令牌吊销"
+            else:
+                reason = event
+        risk = str(rec.get("risk") or "")
+        if not risk:
+            # 令牌 risk_cap 构造期硬锁 MEDIUM（HIGH 在 issue/consume 双向硬拒），
+            # 所以缺省按 MEDIUM 记，不是猜。
+            risk = RiskLevel.MEDIUM.value
+        payload = {
+            "agent": self.agent,
+            "action_type": action_type,
+            "target": str(rec.get("target") or scope or token_id),
+            "paths": [],
+            "risk": risk,
+            "decision": "token",
+            "reason": reason,
+            "result": "token",
+            "backups": [],
+            "event": event,
+            "token_id": token_id,
+        }
+        try:
+            self.audit.log(payload)
+        except Exception:  # noqa: BLE001 - 审计失败不得反过来打断留痕/主流程
+            pass
+
+    def _killswitch_active(self) -> bool:
+        ks = self.kill_switch
+        try:
+            return bool(ks is not None and ks.is_tripped())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _revoke_once(self, reason: str) -> int:
+        """按原因一次性吊销全部令牌；同一原因只生效一次（幂等）。"""
+        if self.token_store is None or reason in self._revoked_reasons:
+            return 0
+        self._revoked_reasons.add(reason)
+        return self.token_store.revoke_all(reason)
+
+    def _sync_token_revocations(self) -> None:
+        """把"全局暂停"投影到令牌库：急停 / 全局熔断一旦成立，存量令牌全废。
+
+        刻意做成惰性投影、而不是把吊销写进 ``evaluate`` 第 0 步：evaluate 的契约是
+        "只判定不执行"，纯查询（dry-run、单测）不该改状态。开关本身仍由
+        Breaker / KillSwitch 自己判定，这里只做状态 → 副作用的一次性同步。
+        """
+        if self.token_store is None:
+            return
+        if self._killswitch_active():
+            self._revoke_once("killswitch")
+        if self.breaker.is_global_open():
+            self._revoke_once("global_breaker")
+
+    def close(self) -> None:
+        """会话结束：吊销全部存量令牌并拒绝后续签发。幂等。
+
+        漏调不会造成越权：令牌纯内存、带 TTL 与次数上限，且进程退出即消失。这是
+        可接受的降级，不是安全依赖。
+        """
+        self._revoke_once("session_closed")
+        self._closed = True
 
     # ---------- 判定 ----------
 
@@ -330,9 +466,68 @@ class Guard:
             for p in action.paths
         ]
 
+    def _consume_token(self, action: Action, decision: GuardDecision
+                       ) -> Tuple[bool, str, str]:
+        """CONFIRM 之前先看令牌；返回 ``(是否命中, token_id, 说明)``。
+
+        未命中时第三项是原因，供确认文案解释"为什么还是问我"。策略未启用时三项
+        全空，调用方行为与 P16 前逐字一致。
+
+        ``decision`` 必须透传：``consume`` 用它复检 ``wildcard_count`` 等资格项，
+        不传等于拿一张"无通配、无标记"的空裁定去校验，把 gate 挡下来的动作又放回
+        令牌通道。
+        """
+        store = self.token_store
+        if store is None or not store.policy.enabled:
+            return False, "", ""
+        ok, token_id, why = store.consume(
+            action, decision.risk,
+            decision=decision,
+            session_id=self._session_id,
+            killswitch_active=self._killswitch_active(),
+            global_breaker_open=self.breaker.is_global_open(),
+        )
+        return ok, (token_id if ok else ""), why
+
+    def _issue_token(self, action: Action, decision: GuardDecision,
+                     strict: bool) -> Tuple[bool, str, str]:
+        """人工批准后尝试签发令牌；返回 ``(是否接管, 说明, token_id)``。
+
+        接管 = 签发成功，此时调用方**不得**再登记会话白名单：白名单会让同类动作
+        在 ``evaluate`` 第 4 步直接 ALLOW，动作根本走不到 CONFIRM，令牌永远消费
+        不到，两套机制同时开启等于把令牌做成摆设（P17 推演 B1）。令牌覆盖了白名单
+        的全部能力，并额外带 TTL / 次数上限 / 目标指纹 / 界面漂移约束——能力不减、
+        约束更严。
+
+        非人工来源（``CallbackConfirmHandler`` / ``TimeoutConfirmHandler``）签发
+        必然失败，这是 ``TokenStore.issue`` 里的硬闸，此处不做任何降级绕过。
+        """
+        store = self.token_store
+        if store is None or not store.policy.enabled:
+            return False, "", ""
+        if self._closed:
+            return False, "；令牌未签发（会话已关闭）", ""
+        tok = store.issue(
+            action, decision,
+            mode=self.token_mode,
+            session_id=self._session_id,
+            issuer=self.agent,
+            human_source=bool(getattr(self.gate, "human_source", False)),
+        )
+        if tok is None:
+            why = store.last_issue_error or "未知原因"
+            return False, f"；令牌未签发（{why}），按单次批准处理", ""
+        mode_txt = "单次" if tok.mode == "single" else "租约"
+        note = (f"；已签发{mode_txt}令牌（{tok.scope}，最多 {tok.max_uses} 次），"
+                f"同类动作后续免确认")
+        return True, note, tok.token_id
+
     def execute(self, action: Action, executor: Optional[Executor] = None) -> GuardResult:
         """判定 + 确认门禁 + 备份 + 执行 + 审计 + 熔断。"""
         self._pin_absolute_paths(action)
+        # 急停 / 全局熔断一成立就作废存量令牌：否则"全局暂停"期间的同类动作还能
+        # 靠旧令牌继续跑，暂停语义形同虚设。
+        self._sync_token_revocations()
         key = self._breaker_key(action)
         decision = self.evaluate(action)
         reason = decision.reason
@@ -340,31 +535,49 @@ class Guard:
         result = GuardResult(decision.decision, decision.risk, reason)
 
         approved = False
+        token_id = ""
         if decision.decision == Decision.ALLOW:
             approved = True
         elif decision.decision == Decision.CONFIRM:
             desc = self._describe(action, decision)
             # 二次确认：GUI 真点击命中敏感区域时由 build_action 打标，要求真人确认
             strict = bool((action.metadata or {}).get("require_second_confirm"))
-            answer = self.gate.request(desc, strict=strict)
-            approved = answer is True
-            if approved:
+            # 令牌先于人工：命中即视为"本会话已就同类动作批准过"
+            hit, token_id, token_note = self._consume_token(action, decision)
+            if hit:
+                approved = True
                 result = GuardResult(Decision.ALLOW, decision.risk,
-                                     decision.reason + ("；二次确认已批准" if strict else "；人工确认已批准"))
-                note = self._register_session_approval(action, decision, strict)
-                if note:
-                    result.reason += note
+                                     decision.reason + f"；{token_note}")
             else:
-                deny_note = "人工确认被拒绝或超时（默认拒绝）"
-                if strict:
-                    note = getattr(self.gate, "last_reject_note", "")
-                    deny_note = f"二次确认未通过（{note or '拒绝或超时'}），按拒绝处理"
-                decision = GuardDecision(
-                    Decision.DENY, decision.risk,
-                    reason + f"；{deny_note}",
-                    wildcard_count=decision.wildcard_count,
-                    wildcard_samples=decision.wildcard_samples)
-                result = GuardResult(Decision.DENY, decision.risk, decision.reason)
+                answer = self.gate.request(desc, strict=strict)
+                approved = answer is True
+                if approved:
+                    result = GuardResult(Decision.ALLOW, decision.risk,
+                                         decision.reason + ("；二次确认已批准" if strict else "；人工确认已批准"))
+                    if token_note:
+                        result.reason += f"；令牌未命中（{token_note}）"
+                    taken, issue_note, new_id = self._issue_token(
+                        action, decision, strict)
+                    if issue_note:
+                        result.reason += issue_note
+                    if taken:
+                        token_id = new_id
+                    else:
+                        # 没接管才登记白名单：两者同时生效会让令牌永不消费
+                        note = self._register_session_approval(action, decision, strict)
+                        if note:
+                            result.reason += note
+                else:
+                    deny_note = "人工确认被拒绝或超时（默认拒绝）"
+                    if strict:
+                        note = getattr(self.gate, "last_reject_note", "")
+                        deny_note = f"二次确认未通过（{note or '拒绝或超时'}），按拒绝处理"
+                    decision = GuardDecision(
+                        Decision.DENY, decision.risk,
+                        reason + f"；{deny_note}",
+                        wildcard_count=decision.wildcard_count,
+                        wildcard_samples=decision.wildcard_samples)
+                    result = GuardResult(Decision.DENY, decision.risk, decision.reason)
         else:
             result = GuardDecision_to_result(decision)
 
@@ -423,14 +636,30 @@ class Guard:
             self.breaker.record_success(key)
             result.executed = True
             self._audit(action, result, status="ok", backups=backups,
-                        extras={"delete_verify": verify_note} if verify_note else None)
+                        extras=self._audit_extras(verify_note, token_id))
         else:
             self.breaker.record_failure(key)
             result.reason = f"执行失败: {exec_error}"
             self._audit(action, result, status="fail", backups=backups,
-                        extras={"delete_verify": verify_note} if verify_note else None)
+                        extras=self._audit_extras(verify_note, token_id))
         result.backups = backups
         return result
+
+    @staticmethod
+    def _audit_extras(verify_note: Optional[str],
+                      token_id: str) -> Optional[Dict[str, Any]]:
+        """动作审计的附加字段。
+
+        令牌只落前 12 位：够把"这次执行是哪张令牌放行的"与令牌事件对上，又不至于
+        让审计文件变成可直接复用的令牌清单（令牌纯内存，ID 泄露本身不构成授权，
+        但没必要多留一份）。
+        """
+        extras: Dict[str, Any] = {}
+        if verify_note:
+            extras["delete_verify"] = verify_note
+        if token_id:
+            extras["token_id"] = token_id[:12]
+        return extras or None
 
     # ---------- 会话白名单自动登记 ----------
 
@@ -441,18 +670,13 @@ class Guard:
         这些动作即便人工批准过一次，也要求每次重新确认——它们的共同点是
         单次批准所依据的信息不足以覆盖下一次：批量目标会变、二次确认本就是
         "每次都要人看"的硬闸、外发/落地/编码特征是降级来的高危信号。
+
+        判定项不再在本文件维护：P16 时这里与 ``token.token_eligible`` 各写一份，
+        任一侧新增禁项另一侧不会同步（"白名单拦了、令牌放行"）。现统一由
+        ``token.approval_blockers`` 出判定，本函数只负责白名单语境的文案。
         """
-        if strict:
-            return "二次确认类动作不进入会话白名单"
-        meta = action.metadata or {}
-        if meta.get("require_second_confirm"):
-            return "需二次确认的动作不进入会话白名单"
-        if decision.wildcard_count:
-            return "通配/批量目标动作不进入会话白名单"
-        if (meta.get("exfil") or meta.get("drop_file")
-                or meta.get("obfuscated") or meta.get("decoded_command")):
-            return "含外发/落地/编码特征的动作不进入会话白名单"
-        return ""
+        return approval_blockers(action, decision, strict=strict,
+                                 context="whitelist")
 
     def _register_session_approval(self, action: Action, decision: GuardDecision,
                                    strict: bool) -> str:

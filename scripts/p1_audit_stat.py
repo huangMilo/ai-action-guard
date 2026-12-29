@@ -43,8 +43,13 @@ def main(argv: list) -> int:
     print(f"审计文件 {audit}")
     print(f"文件 {len(raw)} 字节，U+FFFD 计数 = {text.count(chr(0xFFFD))}")
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    rows = [json.loads(ln) for ln in lines]
-    print(f"记录 {len(rows)} 条")
+    all_rows = [json.loads(ln) for ln in lines]
+    # P17 起审计流里会混入令牌事件（token_issued/consumed/revoked），它们没有
+    # 动作语义，混进来会在 decision/risk/result 里堆出 None 桶并把 blocked_ratio
+    # 算小。本报表只看动作，按 event 标记剔除；令牌事件另由 P19 报表统计。
+    rows = [r for r in all_rows if not r.get("event")]
+    token_rows = [r for r in all_rows if r.get("event")]
+    print(f"记录 {len(rows)} 条（令牌事件 {len(token_rows)} 条已排除）")
 
     def dist(key: str) -> dict:
         return dict(collections.Counter(str(r.get(key)) for r in rows))

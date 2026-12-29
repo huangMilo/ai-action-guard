@@ -28,6 +28,9 @@ from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
 from .paths import (LINUX_BLACKLIST, WINDOWS_BLACKLIST, check_traversal,
                     is_blacklisted, is_sensitive, normalize_path)
 from .risk import decide_risk, risk_name
+from .token import (ConfirmToken, TokenPolicy, TokenStore, approval_blockers,
+                    normalize_command, scope_identity, target_fingerprint,
+                    token_eligible)
 from .uia import (ElementRef, RemapResult, Snapshot, SnapshotCache, TtlPolicy,
                   build_action, detect_ambiguity, judge_element_risk,
                   judge_task_intent, max_risk, normalize_task, parse_model_output,
@@ -52,6 +55,8 @@ __all__ = [
     "WINDOWS_BLACKLIST", "LINUX_BLACKLIST", "check_traversal",
     "is_blacklisted", "is_sensitive", "normalize_path",
     "decide_risk", "risk_name", "describe_expansion", "expand_pattern",
+    "ConfirmToken", "TokenPolicy", "TokenStore", "approval_blockers",
+    "normalize_command", "scope_identity", "target_fingerprint", "token_eligible",
     "has_wildcard_or_var",
     "ElementRef", "RemapResult", "Snapshot", "SnapshotCache", "TtlPolicy", "build_action",
     "detect_ambiguity", "judge_element_risk", "judge_task_intent", "max_risk",

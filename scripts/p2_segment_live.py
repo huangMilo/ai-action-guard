@@ -38,6 +38,7 @@ CLS_FILE = os.path.join(TEMP, "range_class.txt")
 from ai_action_guard.confirm import CallbackConfirmHandler, ConfirmGate  # noqa: E402
 from ai_action_guard.plan_segment import (SEG_MAX_SEGMENTS,  # noqa: E402
                                           SEG_TOTAL_STEP_LIMIT)
+from ai_action_guard.token import TokenPolicy                           # noqa: E402
 from uia_executor import UiaBridge                                      # noqa: E402
 
 user32 = ctypes.windll.user32
@@ -128,8 +129,12 @@ def focus_range():
 
 # ------------------------------------------------------------------ 桥接构造
 
-def build_bridge(budget=20):
-    """auto_allow_medium=True + 自动应答器：中危填表一律批准，等同人已授权。"""
+def build_bridge(budget=20, token_policy=None):
+    """auto_allow_medium=True + 自动应答器：中危填表一律批准，等同人已授权。
+
+    token_policy 传 TokenPolicy(enabled=True) 时走 P17 令牌接管：第一段批准后签发
+    租约令牌，后续同类动作由令牌放行、不再问人；不传则维持白名单老路径。
+    """
     log = []
 
     def cb(desc):
@@ -139,7 +144,8 @@ def build_bridge(budget=20):
     b = UiaBridge(agent="p2-segment", ttl=8.0, include_desktop=False,
                   include_taskbar=False, extra_windows=[cls_name()],
                   post_action_wait=0.45, auto_allow_medium=True,
-                  max_session_approvals=budget)
+                  max_session_approvals=budget, token_policy=token_policy,
+                  token_mode="lease")
     b.guard.gate = ConfirmGate(CallbackConfirmHandler(cb, human_source=True))
     return b, log
 
@@ -191,8 +197,12 @@ def save(records):
 
 # ------------------------------------------------------------------ S 组
 
-def group_s():
-    """脚本化 2/2/2 三段，共 6 步，验证编排层在真机上不误杀正常长任务。"""
+def group_s(token=False):
+    """脚本化 2/2/2 三段，共 6 步，验证编排层在真机上不误杀正常长任务。
+
+    token=True 时同一条链路改走 P17 令牌接管：第一次批准后签发租约令牌，同类动作
+    后续由令牌放行，confirm_calls 应明显少于 token=False 的对照。
+    """
     # 靶场里 TextBox 设了 AccessibleName（UIA Name = 「输入框」），
     # Button 只设了 Text（UIA Name = 按钮文字），所以名称定位要用「确定」而非控件 Name。
     segments = [
@@ -213,15 +223,19 @@ def group_s():
     reset()
     focus_range()
     before = state()
-    b, gate_log = build_bridge()
+    pol = TokenPolicy(enabled=True, mode="lease") if token else None
+    b, gate_log = build_bridge(token_policy=pol)
     out = b.run_segments(TASK6, decider, allow_real=True,
                          max_segments=SEG_MAX_SEGMENTS,
                          step_limit=SEG_TOTAL_STEP_LIMIT, segment_steps=4)
-    rec = brief(out, "S-脚本三段")
+    rec = brief(out, "T-令牌接管三段" if token else "S-脚本三段")
     rec["before"], rec["after"] = before, state()
     rec["segments_asked"] = state_log["i"]
     rec["prompt_has_progress"] = ["[1-" in p for p in state_log["prompts"]]
     rec["confirm_calls"] = len(gate_log)
+    rec["session_approvals"] = b.guard.allowlist.approved_count()
+    if b.guard.token_store is not None:
+        rec["token_stats"] = b.guard.token_store.stats()
     return rec
 
 
@@ -295,6 +309,8 @@ def main():
             out.append(group_m())
         if which == "m2":
             out.append(group_m(hint=True))
+        if which == "t":
+            out.append(group_s(token=True))
     finally:
         stop_range(proc)
     save(out)

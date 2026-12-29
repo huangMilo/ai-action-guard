@@ -27,6 +27,7 @@ import uiautomation as auto
 
 from ai_action_guard import Guard
 from ai_action_guard.models import Action, Decision, GuardResult, RiskLevel
+from ai_action_guard.token import TokenPolicy
 from ai_action_guard.plan_segment import (SEG_DECISION_RETRIES, SEG_MAX_SEGMENTS,
                                           SEG_MAX_STEPS, SEG_TOTAL_STEP_LIMIT,
                                           STOP_DECISION_ERROR, STOP_DONE,
@@ -166,7 +167,9 @@ class UiaBridge:
                  plan_wait_max_polls: int = PLAN_WAIT_MAX_POLLS,
                  post_action_wait: float = POST_ACTION_WAIT,
                  auto_allow_medium: bool = False,
-                 max_session_approvals: int = 50):
+                 max_session_approvals: int = 50,
+                 token_policy: Optional[TokenPolicy] = None,
+                 token_mode: str = "lease"):
         auto.SetGlobalSearchTimeout(1.0)
         self.agent = agent
         self.max_depth = max_depth
@@ -181,7 +184,9 @@ class UiaBridge:
         # 的元素身份，二次确认 / 通配 / 外发编码类动作永不进白名单。
         self.guard = UiaGuard(agent=agent, audit_log=audit_log,
                               auto_allow_medium=auto_allow_medium,
-                              max_session_approvals=max_session_approvals)
+                              max_session_approvals=max_session_approvals,
+                              token_policy=token_policy,
+                              token_mode=token_mode)
         if confirm_timeout is not None:
             try:
                 self.guard.gate.handler.timeout = confirm_timeout
@@ -196,6 +201,24 @@ class UiaBridge:
         # 动作后稳定等待（0 表示不等；联调时可按应用响应速度上调）
         self.post_action_wait = max(0.0, float(post_action_wait))
         self._win_uia_fallback = False
+
+    def close(self) -> None:
+        """结束会话：吊销存量令牌（幂等）。
+
+        无人值守链路里 ``run_plan`` / ``run_segments`` 在 finally 里调；漏调属于
+        可接受降级——令牌纯内存、带 TTL 与次数上限，进程退出即消失。
+        """
+        try:
+            self.guard.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "UiaBridge":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
 
     # ---------- 元素枚举 ----------
 
@@ -680,6 +703,28 @@ class UiaBridge:
                      step_limit: int = SEG_TOTAL_STEP_LIMIT,
                      segment_steps: int = SEG_MAX_STEPS,
                      decision_retries: int = SEG_DECISION_RETRIES) -> Dict:
+        """无人值守对外入口：只比 ``_run_segments`` 多做一件事——收工吊销令牌。
+
+        段与段之间共享同一个 Guard 会话，令牌跨段仍可复用（这正是它的价值：一次
+        批准覆盖同类动作的重复确认）；整条链路结束才吊销，会话边界才是清晰的。
+        """
+        try:
+            return self._run_segments(
+                task, decider, extra_check=extra_check,
+                allow_real=allow_real, max_segments=max_segments,
+                step_limit=step_limit, segment_steps=segment_steps,
+                decision_retries=decision_retries)
+        finally:
+            self.close()
+
+    def _run_segments(self, task: str,
+                      decider: Callable[[str, str], Optional[Dict]],
+                      extra_check: Optional[Callable[[str, Snapshot], Tuple[bool, str]]] = None,
+                      allow_real: bool = True,
+                      max_segments: int = SEG_MAX_SEGMENTS,
+                      step_limit: int = SEG_TOTAL_STEP_LIMIT,
+                      segment_steps: int = SEG_MAX_STEPS,
+                      decision_retries: int = SEG_DECISION_RETRIES) -> Dict:
         """长任务切成 ≤4 步的短段，逐段重新看界面决策后再执行。
 
         与 run_plan 的唯一区别是「一次问模型多少」：run_plan 一次要整条计划，
