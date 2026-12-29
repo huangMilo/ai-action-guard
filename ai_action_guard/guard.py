@@ -536,8 +536,12 @@ class Guard:
 
         approved = False
         token_id = ""
+        # 放行来源：落审计后统计侧才能区分"人工批准"与"令牌复用"，进而算
+        # token_hit_ratio（免问率）。空串表示这次没走到放行。
+        confirm_source = ""
         if decision.decision == Decision.ALLOW:
             approved = True
+            confirm_source = "allowlist" if "会话白名单" in decision.reason else "auto"
         elif decision.decision == Decision.CONFIRM:
             desc = self._describe(action, decision)
             # 二次确认：GUI 真点击命中敏感区域时由 build_action 打标，要求真人确认
@@ -546,12 +550,14 @@ class Guard:
             hit, token_id, token_note = self._consume_token(action, decision)
             if hit:
                 approved = True
+                confirm_source = "token"
                 result = GuardResult(Decision.ALLOW, decision.risk,
                                      decision.reason + f"；{token_note}")
             else:
                 answer = self.gate.request(desc, strict=strict)
                 approved = answer is True
                 if approved:
+                    confirm_source = "human"
                     result = GuardResult(Decision.ALLOW, decision.risk,
                                          decision.reason + ("；二次确认已批准" if strict else "；人工确认已批准"))
                     if token_note:
@@ -636,29 +642,37 @@ class Guard:
             self.breaker.record_success(key)
             result.executed = True
             self._audit(action, result, status="ok", backups=backups,
-                        extras=self._audit_extras(verify_note, token_id))
+                        extras=self._audit_extras(verify_note, token_id, confirm_source))
         else:
             self.breaker.record_failure(key)
             result.reason = f"执行失败: {exec_error}"
             self._audit(action, result, status="fail", backups=backups,
-                        extras=self._audit_extras(verify_note, token_id))
+                        extras=self._audit_extras(verify_note, token_id, confirm_source))
         result.backups = backups
         return result
 
     @staticmethod
     def _audit_extras(verify_note: Optional[str],
-                      token_id: str) -> Optional[Dict[str, Any]]:
+                      token_id: str,
+                      confirm_source: str = "") -> Optional[Dict[str, Any]]:
         """动作审计的附加字段。
 
         令牌只落前 12 位：够把"这次执行是哪张令牌放行的"与令牌事件对上，又不至于
         让审计文件变成可直接复用的令牌清单（令牌纯内存，ID 泄露本身不构成授权，
         但没必要多留一份）。
+
+        ``confirm_source`` 记这次放行靠什么：``human``（当场人工批准）/``token``
+        （令牌复用免问）/``allowlist``（会话白名单）/``auto``（低风险直接放行）。
+        统计侧用它算 token_hit_ratio，否则审计里"批准后"一律记 allow，人工与
+        令牌完全不可分。
         """
         extras: Dict[str, Any] = {}
         if verify_note:
             extras["delete_verify"] = verify_note
         if token_id:
             extras["token_id"] = token_id[:12]
+        if confirm_source:
+            extras["confirm_source"] = confirm_source
         return extras or None
 
     # ---------- 会话白名单自动登记 ----------

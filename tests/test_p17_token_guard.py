@@ -320,3 +320,35 @@ class TestAuditAdapter:
         g = Guard(confirm_gate=gate, auto_allow_medium=True, token_store=store)
         g.execute(overwrite_action(tmp_path), executor=lambda x: None)
         assert [e["event"] for e in seen] == ["token_issued"]
+
+    def test_action_row_records_confirm_source(self, tmp_path):
+        """审计必须能区分人工批准与令牌复用，否则 token_hit_ratio 算不出来。"""
+        audit = tmp_path / "audit.jsonl"
+        gate, _ = counter_gate(human_source=True)
+        g, store, _clock = make_guard(gate, auto_allow_medium=True,
+                                      audit_log=str(audit))
+        g.execute(overwrite_action(tmp_path), executor=lambda x: None)   # 人工批准
+        g.execute(overwrite_action(tmp_path), executor=lambda x: None)   # 令牌复用
+        rows = [r for r in read_audit(audit) if not r.get("event")]
+        assert [r.get("confirm_source") for r in rows] == ["human", "token"]
+
+    def test_low_risk_row_marked_auto(self, tmp_path):
+        """低风险直接放行记 auto，不混进 token_hit_ratio 的分母。"""
+        audit = tmp_path / "audit.jsonl"
+        gate, _ = counter_gate(human_source=True)
+        g, store, _clock = make_guard(gate, auto_allow_medium=True,
+                                      audit_log=str(audit))
+        g.execute(overwrite_action(tmp_path, risk=RiskLevel.LOW),
+                  executor=lambda x: None)
+        rows = [r for r in read_audit(audit) if not r.get("event")]
+        assert rows and rows[0].get("confirm_source") == "auto"
+
+    def test_denied_row_has_no_confirm_source(self, tmp_path):
+        """被拒的动作没有放行来源，字段应为空（统计侧靠 decision 过滤）。"""
+        audit = tmp_path / "audit.jsonl"
+        gate = deny_gate()
+        g, store, _clock = make_guard(gate, audit_log=str(audit))
+        g.execute(overwrite_action(tmp_path), executor=lambda x: None)
+        rows = [r for r in read_audit(audit) if not r.get("event")]
+        blocked = [r for r in rows if r.get("result") == "blocked"]
+        assert blocked and not blocked[0].get("confirm_source")

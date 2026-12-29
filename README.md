@@ -340,7 +340,9 @@ bridge = UiaBridge(token_policy=policy, token_mode="lease")
 
 P2 靶场实测（`scripts/p2_segment_live.py ta`，令牌 + 真实文件审计）：三段六步全绿、终态 `输入=44 / 已确认:44`、`confirm_calls=1`、`session_approvals=0`、令牌 `issued=1 / consumed=2 / revoked=1 / active=0`；审计落盘 10 行 = 6 动作行 + 4 令牌事件行，`scope_exe_samples=["powershell.exe"]`（证明 `ui_exe` 在真机链路生效），统计脚本输出"记录 6 条（令牌事件 4 条已排除）"。
 
-**已知局限**：令牌库纯内存、不跨进程不落盘（刻意的：落盘等于把"本会话一次性意图"升格为长期通行证）；`ui_exe` 查不到时降级为控件级作用域（不放宽，只是少了 exe 维度）；`token_hit_ratio` / `pending_backlog` 等闸门指标尚未接入统计（P18）。
+**已知局限**：令牌库纯内存、不跨进程不落盘（刻意的：落盘等于把"本会话一次性意图"升格为长期通行证）；`ui_exe` 查不到时降级为控件级作用域（不放宽，只是少了 exe 维度）；`token_hit_ratio` 已接入 `p1_audit_stat.py`，`pending_backlog` 的分子（`pending_*` 事件）要等 P18 deferred 模式落地才有真实数据。
+
+**闸门指标**（`scripts/p1_audit_stat.py` 输出）：`confirm_source` 字段把"批准后一律记 allow"拆成 `human` / `token` / `allowlist` / `auto` 四类，`token_hit_ratio = token / (human + token)` 即需要人工判定的动作里靠令牌免问的比例；P2 靶场 `ta` 组实测 `2/3 = 66.67%`（1 次人工批准 + 2 次令牌复用，3 次低风险 `auto` 不入分母）。
 
 ### 敏感区域矩形库 + 点击前强制二次确认
 
