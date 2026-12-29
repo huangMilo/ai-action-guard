@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from ..models import Action
 from ..uia import (ElementRef, Snapshot, build_action, parse_model_output,
@@ -59,6 +59,9 @@ class DecideResult:
     parsed: Optional[Dict[str, Any]] = None
     action: Optional[Action] = None
     messages: List[Dict[str, Any]] = field(default_factory=list)
+    # 截图来源：caller=调用方显式传入 / perception=P20 感知层补齐 /
+    # ""=本次决策没有画面。审计要能区分"模型没看图"和"看了另一张图"。
+    screenshot_from: str = ""
 
     @property
     def actionable(self) -> bool:
@@ -71,7 +74,13 @@ class DecideResult:
 
 
 class UiTarsDecider:
-    """UI-TARS 决策器。client 可注入，默认本机 llama.cpp 18080。"""
+    """UI-TARS 决策器。client 可注入，默认本机 llama.cpp 18080。
+
+    ``capture`` 是 P20 接线的关键：它是一个
+    ``Callable[[Snapshot], Optional[bytes]]``，在调用方没传 ``screenshot``
+    时补齐画面（通常来自 ``perception.make_screenshot_provider``）。
+    补不上就返回 None，决策退化为纯文本——截屏失败不该让判定链断掉。
+    """
 
     def __init__(
         self,
@@ -79,6 +88,7 @@ class UiTarsDecider:
         system_prompt: str = SYSTEM_PROMPT,
         agent: str = "ui-tars",
         max_table_rows: int = 200,
+        capture: Optional[Callable[[Snapshot], Optional[bytes]]] = None,
     ) -> None:
         if max_table_rows <= 0:
             raise ValueError("max_table_rows 必须为正数")
@@ -86,6 +96,8 @@ class UiTarsDecider:
         self.system_prompt = system_prompt
         self.agent = agent
         self.max_table_rows = int(max_table_rows)
+        self.capture = capture
+        self.capture_errors: List[str] = []
 
     # ---------------------------------------------------------------- 提示词
 
@@ -123,6 +135,10 @@ class UiTarsDecider:
     ) -> DecideResult:
         """跑一次真实决策。异常向上抛（由调用方决定重试或降级）。"""
         messages = self.build_messages(task, snapshot)
+        source = "caller" if screenshot else ""
+        if not screenshot and self.capture is not None:
+            screenshot = self._capture_for(snapshot)
+            source = "perception" if screenshot else ""
         images: Optional[Sequence[Union[str, bytes, bytearray]]] = [screenshot] if screenshot else None
         raw = self.client.chat(messages, images=images, **chat_overrides)
         obj = parse_model_output(raw)
@@ -134,7 +150,21 @@ class UiTarsDecider:
         return DecideResult(
             element=element, op=op, value=value, note=note,
             raw=raw, parsed=obj, action=action, messages=messages,
+            screenshot_from=source,
         )
+
+    def _capture_for(self, snapshot: Snapshot) -> Optional[Union[str, bytes, bytearray]]:
+        """调感知层补图。任何异常都吞掉并记账：没有画面只是少一路证据，
+        不是决策失败的理由。"""
+        try:
+            shot = self.capture(snapshot)          # type: ignore[misc]
+        except Exception as exc:                   # noqa: BLE001 - 见上
+            self.capture_errors.append(f"{type(exc).__name__}: {exc}")
+            return None
+        if not shot:
+            self.capture_errors.append("capture_returned_empty")
+            return None
+        return shot
 
     def decide_safe(
         self,

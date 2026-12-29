@@ -14,7 +14,7 @@ AIGC:
 为开源 computer-use AI agent（UI-TARS / open-computer-use / Browser Use / Agent-S 等）提供的 **Marvis 式安全权限管控层**。所有 AI 动作（shell 命令、文件删除/覆盖/移动/重命名、配置修改、GUI 键鼠操作等）必须先经过本管控层判定，才能落地执行。
 
 - Python 3.10+，**仅依赖标准库**
-- 覆盖动作拦截解析、三级风险定级、路径保护、通配符/变量穿透防护、确认门禁、审计日志、回滚备份、熔断（执行失败 + 被拒双计数 + 全局拒绝窗口）、MCP 工具语义映射（写工具强制存在性探测，防"覆盖被当成新建"降级放行）、集成示例、pytest 单元测试
+- 覆盖动作拦截解析、三级风险定级、路径保护、通配符/变量穿透防护、确认门禁、审计日志、回滚备份、熔断（执行失败 + 被拒双计数 + 全局拒绝窗口）、MCP 工具语义映射（写工具强制存在性探测，防"覆盖被当成新建"降级放行）、视觉感知层（窗口级截屏 + Windows 内置 OCR + 可审计感知快照）、集成示例、pytest 单元测试
 
 ---
 
@@ -555,6 +555,50 @@ python upload.py          # 命令行干净，脚本体内 requests.post(url, fi
 - `LICENSE`：MIT
 - `.github/workflows/ci.yml`：`windows-latest` + `ubuntu-latest` × Python 3.10/3.11/3.12，`pip install -e ".[dev]"` 后跑离线回归；`--basetemp` 指向 `runner.temp` 下的唯一目录，避开 Windows 复用 basetemp 的 `PermissionError`。Windows 专有用例（真实 `reg export`）以 `skipif(os.name != "nt")` 处理，跨平台不会红。
 
+#### 感知层（P20）：窗口级截屏 + Windows 内置 OCR
+
+P12 的 `UiTarsDecider` 一直有个空转参数：`screenshot` 传得进去，但**没人负责产生它**。P20 把这条链路补齐——决策器不再"等调用方给图"，而是自己向感知层要一帧当前窗口。
+
+三层各管一件事，互不越界：
+
+| 模块 | 职责 | 关键约束 |
+| --- | --- | --- |
+| `perception/capture.py` | 只截**目标窗口**。`ctypes` 调 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，失败退化 `PrintWindow(0)`，再退化 `BitBlt` | 不用全屏抓取：全屏会被遮挡层污染，多屏高 DPI 下还会坐标漂移。缓存 key=`(hwnd, rect)`、TTL=500ms，窗口被拖动（rect 变了）立即失效 |
+| `perception/ocr.py` | Windows 内置 OCR（`Windows.Media.Ocr`），经常驻 PowerShell 子进程按行 JSON 通信；Tesseract 可选兜底 | 零第三方依赖。**识别失败按"未知"处理，不返回空列表冒充"画面没文字"**——这两者会让后续判定走向相反结论 |
+| `perception/snapshot.py` | 合成 `PerceptionSnapshot`：截屏 + OCR 块 + UIA 节点投影，坐标统一成 `ltbr` 屏幕坐标，给出 `digest` 与 `resolve_target()` 交叉事实 | 审计只写 `digest` 与计数，**不写界面原文** |
+
+接上决策器只要一行：
+
+```python
+from ai_action_guard.perception import WindowCapturer, load_engine, make_screenshot_provider
+from ai_action_guard.backends.ui_tars import UiTarsDecider
+
+engine = load_engine("auto", warm=True)          # warm 挪走 OCR 冷启动（约 2.2s）
+decider = UiTarsDecider(
+    client=client,
+    capture=make_screenshot_provider(WindowCapturer(), hwnd),   # 补齐 screenshot
+)
+res = decider.decide(task, snapshot)
+res.screenshot_from        # "caller" / "perception" / "" —— 审计看得见模型到底看没看图
+```
+
+失败语义是刻意设计的：截屏失败 → `_capture_for()` 吞掉异常记进 `capture_errors`，判定**照常进行**（退化为纯文本），不因为"没抓到图"就整链崩掉；而 `perceive()` 自身截屏失败必须抛 `CaptureError`——"没有画面事实"不能悄悄变成"画面是空的"。
+
+真机实测（记事本窗口 1920×1118，`printwindow` 后端，Windows 内置 OCR）：
+
+| 指标 | 实测 | P20 要求 |
+| --- | --- | --- |
+| 稳态单帧（截屏+OCR+快照） | 164–207ms | ≤400ms |
+| 首帧（引擎已热身） | 222–230ms | ≤400ms |
+| OCR 冷启动（一次性） | ≈2.2s | 由 `load_engine(warm=True)` 在启动阶段消化 |
+| 截屏本体 | 38ms（原 190ms） | — |
+
+两个性能坑都是实测才暴露的：`bgra_to_rgb` 原来逐像素循环搬 1280×745 要 150ms，换成切片赋值 `out[0::3]=buf[2::4]` 后约 10ms；OCR 每次新建引擎第一次调用要 2.2s，稳态只有 50ms，所以 `warm` 参数是必需项，不是优化项。
+
+交叉校验口径（给 P21 用）：`resolve_target(point)` 返回 UIA 名与 OCR 名是否一致——`True` / `False` / **`None`** 三态。OCR 不可用、目标区无文本、UIA 侧无名字，一律 `None`（`reason` 写明是哪一种）。P21 的规则是"OCR 未知时不降级、不猜测"，所以这个三态必须在上游就分清楚，不能用 `False` 顶替。
+
+UIA 文本补齐率用 `fill_ratio()` 统计，分母只算 **UIA 自己说不出名字**的元素（Name 为空或规范化后短于 2 字符）。把它们混进全部元素里统计，会被一堆本来就有名字的菜单项稀释成一个无意义的数字——`coverage_ratio()` 是那个宽口径，别拿它当验收指标。记事本样本里无名节点只有 3 个，样本量不足以支撑结论，正式数字在 P22 真机靶场给。
+
 ---
 
 ## 五、集成方式
@@ -676,7 +720,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 1142 个用例全部通过）：
+`tests/` 覆盖（当前 1230 个用例全部通过）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
@@ -724,6 +768,8 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 - B3 `ui_exe` 补洞（`test_b3_uia_exe.py`）：`process_image_name()` 非法 pid / 缓存 / 当前进程 / 死 pid 降级空串、`build_action()` 有 exe 才写 `metadata["ui_exe"]`、`extra` 可覆盖、`scope_identity` 随 exe 分叉并大小写折叠、Guard 端到端「同 pid 同控件仅 exe 变化时旧令牌不命中、同 exe 仍命中、缺 exe 保持 P17 行为」
 - P18 挂起待确认（`test_p18_pending.py`）：默认关闭与 sync / lease 模式不挂起（显式注入队列也不生效）、CONFIRM 变 DEFER 且不执行不阻塞不计拒绝、pending 审计行与事件行分列、HIGH 不入队、`resolve` 批准后执行、非真人来源退回、批准失败、拒绝推进、推进时重跑 `evaluate`（挂起期间急停则 `resume_blocked` 并吊销预备令牌）、strict 不跨请求批准、未知 id、TTL 过期、队列满丢最旧、`close()` 与急停清空、`pending_snapshot` 形状、`PendingQueue` 纯单测
 
+- P20 感知层（`test_p20_perception.py`）：全程不碰真实窗口、不起 PowerShell（Win32 取图注入 `FakeNative`、OCR 用假引擎），覆盖 `Rect` 的 `ltbr` 语义与相交/包含/IoU、`encode_png` 编码往返与 CRC、`bgra_to_rgb` 通道切序、`WindowCapturer` 的 TTL 命中/`force` 重采/窗口移动失效/错误计数/`capture_raw` 复用缓存、中英混排 `merge_blocks`、Tesseract TSV 聚合、`Null` 引擎（`available=False` 且 `recognize()` 空、不抛）、`UiaNode` 投影（含 `rect_mode=xywh` 归一）、`texts_agree` 三态、`compute_digest` 稳定性、`to_audit_fields()` **不含界面原文**、`resolve_target` 一致/冲突/未知三分、`perceive` 的 OCR 局部坐标平移与 OCR 失败降级（`ocr_ok=False` + `errors` 记 `ocr_unavailable`，而不是"成功但无文字"）、`fill_ratio` 只把无名元素计入分母、`UiTarsDecider` 无截图时自动补齐/调用方截图优先/截屏异常吞掉并记账/`screenshot_from` 标注来源
+
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
 ```bash
@@ -761,6 +807,12 @@ ai-action-guard/
 │   │   ├── llm.py          #   llama.cpp / OpenAI 兼容 HTTP 客户端
 │   │   ├── ui_tars.py      #   真实 UI-TARS 决策器（截图+快照 -> Action）
 │   │   └── mcp_stdio.py    #   MCP stdio JSON-RPC 2.0 客户端
+│   ├── perception/         # 视觉感知层（P20）
+│   │   ├── __init__.py     #   包导出 + capture_window / make_screenshot_provider
+│   │   ├── capture.py      #   窗口级截屏（PrintWindow → BitBlt）+ PNG 编码 + TTL 缓存
+│   │   ├── ocr.py          #   Windows 内置 OCR（PowerShell 桥）/ Tesseract 兜底
+│   │   ├── snapshot.py     #   PerceptionSnapshot（截屏+OCR+UIA 投影 / digest / 交叉校验）
+│   │   └── windows_ocr_worker.ps1  #   Windows.Media.Ocr 行协议桥接进程
 │   └── guard.py            # Guard 主入口
 ├── examples/
 │   ├── open_computer_use_mcp.py   # 对接 open-computer-use（MCP 形态）
@@ -806,6 +858,8 @@ ai-action-guard/
 │   │   test_p16_token_store.py   # P16 确认令牌纯逻辑（作用域 / 指纹 / 签发消费）
 │   │   test_p17_token_guard.py   # P17 令牌接入 Guard（先令牌后人工 / 不登记白名单）
 │   │   test_p18_pending.py       # P18 挂起待确认（DEFER / 人工推进 / 队列边界）
+│   │   test_p19_audit_chain.py   # P19 哈希链审计 + 独立见证 + 事实回填
+│   │   test_p20_perception.py    # P20 感知层（截屏 / PNG / OCR / 快照 / 决策接线，全假件）
 │   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测

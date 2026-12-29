@@ -8,6 +8,7 @@
 熔断（连续失败 3 次暂停）/ 急停开关（全局热键一键掐断）/
 敏感区域矩形库（几何判级+点击前强制二次确认）/
 UIA 结构化动作通道（元素身份+Ttl 快照+意图判级）/
+感知层（PrintWindow 窗口级截屏 + Windows 内置 OCR + 可审计感知快照）/
 集成示例 / pytest 单元测试。
 
 仅依赖 Python 3.10+ 标准库。
@@ -23,6 +24,10 @@ from .mcp_map import (DEFAULT_TOOL_SPECS, MappingError, ToolSemantics, ToolSpec,
                       suspect_static_create, validate_specs)
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .parser import classify_text, parse_gui_action, parse_shell_command
+from .perception import (CaptureError, CaptureFrame, OcrBlock, OcrEngineError,
+                         PerceptionSnapshot, Rect, TargetFact, UiaNode,
+                         WindowCapturer, load_engine, make_screenshot_provider,
+                         perceive, texts_agree)
 from .pending import PendingEntry, PendingQueue
 from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
                          parse_hotkey)
@@ -64,5 +69,8 @@ __all__ = [
     "detect_ambiguity", "judge_element_risk", "judge_task_intent", "max_risk",
     "normalize_task", "parse_model_output", "remap_ref", "render_table",
     "resolve_decision", "verify_ref",
+    "CaptureError", "CaptureFrame", "OcrBlock", "OcrEngineError",
+    "PerceptionSnapshot", "Rect", "TargetFact", "UiaNode", "WindowCapturer",
+    "load_engine", "make_screenshot_provider", "perceive", "texts_agree",
     "__version__",
 ]
