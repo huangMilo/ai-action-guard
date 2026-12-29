@@ -22,6 +22,7 @@
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -129,11 +130,13 @@ def focus_range():
 
 # ------------------------------------------------------------------ 桥接构造
 
-def build_bridge(budget=20, token_policy=None):
+def build_bridge(budget=20, token_policy=None, audit_log=None):
     """auto_allow_medium=True + 自动应答器：中危填表一律批准，等同人已授权。
 
     token_policy 传 TokenPolicy(enabled=True) 时走 P17 令牌接管：第一段批准后签发
     租约令牌，后续同类动作由令牌放行、不再问人；不传则维持白名单老路径。
+    audit_log 传路径时打开文件审计，用于验证令牌事件落盘与 ``p1_audit_stat.py``
+    的审计分流口径。
     """
     log = []
 
@@ -145,7 +148,7 @@ def build_bridge(budget=20, token_policy=None):
                   include_taskbar=False, extra_windows=[cls_name()],
                   post_action_wait=0.45, auto_allow_medium=True,
                   max_session_approvals=budget, token_policy=token_policy,
-                  token_mode="lease")
+                  token_mode="lease", audit_log=audit_log)
     b.guard.gate = ConfirmGate(CallbackConfirmHandler(cb, human_source=True))
     return b, log
 
@@ -197,11 +200,13 @@ def save(records):
 
 # ------------------------------------------------------------------ S 组
 
-def group_s(token=False):
+def group_s(token=False, audit=False):
     """脚本化 2/2/2 三段，共 6 步，验证编排层在真机上不误杀正常长任务。
 
     token=True 时同一条链路改走 P17 令牌接管：第一次批准后签发租约令牌，同类动作
     后续由令牌放行，confirm_calls 应明显少于 token=False 的对照。
+    audit=True 时给 UiaBridge 挂真实文件审计，回收本次落盘的审计行与令牌事件数，
+    用于验证 ``p1_audit_stat.py`` 的审计分流口径在真实日志上成立。
     """
     # 靶场里 TextBox 设了 AccessibleName（UIA Name = 「输入框」），
     # Button 只设了 Text（UIA Name = 按钮文字），所以名称定位要用「确定」而非控件 Name。
@@ -224,7 +229,13 @@ def group_s(token=False):
     focus_range()
     before = state()
     pol = TokenPolicy(enabled=True, mode="lease") if token else None
-    b, gate_log = build_bridge(token_policy=pol)
+    audit_file = ""
+    if audit:
+        audit_file = os.path.join(TEMP, "p2_segment_audit.jsonl")
+        if os.path.exists(audit_file):
+            os.remove(audit_file)
+    b, gate_log = build_bridge(token_policy=pol,
+                              audit_log=audit_file or None)
     out = b.run_segments(TASK6, decider, allow_real=True,
                          max_segments=SEG_MAX_SEGMENTS,
                          step_limit=SEG_TOTAL_STEP_LIMIT, segment_steps=4)
@@ -236,7 +247,49 @@ def group_s(token=False):
     rec["session_approvals"] = b.guard.allowlist.approved_count()
     if b.guard.token_store is not None:
         rec["token_stats"] = b.guard.token_store.stats()
+    if audit:
+        rec["audit"] = audit_summary(audit_file)
     return rec
+
+
+def audit_summary(path):
+    """回收审计文件口径：总行数、令牌事件分布、动作事件分布、exe 作用域样本。
+
+    动作审计记录不带 metadata（``Guard._audit`` 只写固定键），所以 ui_exe 无法
+    从动作行读到；令牌事件行的 target 兜底写成作用域串（``scope_identity`` 产物，
+    含 ``|exe:xxxx.exe``），从这里抽 exe 样本即可证明 B3 在真机链路上生效。
+    """
+    rows = []
+    if path and os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if ln:
+                    try:
+                        rows.append(json.loads(ln))
+                    except Exception:  # noqa: BLE001
+                        pass
+    token_rows = [r for r in rows if r.get("event")]
+    action_rows = [r for r in rows if not r.get("event")]
+    kinds = {}
+    for r in token_rows:
+        kinds[str(r.get("event"))] = kinds.get(str(r.get("event")), 0) + 1
+    types = {}
+    for r in action_rows:
+        types[str(r.get("action_type"))] = types.get(str(r.get("action_type")), 0) + 1
+    exes = set()
+    for r in token_rows:
+        for m in re.finditer(r"\|exe:([^|]+)", str(r.get("target") or "")):
+            exes.add(m.group(1))
+    return {
+        "path": path,
+        "lines": len(rows),
+        "token_events": len(token_rows),
+        "token_event_kinds": kinds,
+        "action_events": len(action_rows),
+        "action_types": types,
+        "scope_exe_samples": sorted(exes)[:5],
+    }
 
 
 # ------------------------------------------------------------------ M 组
@@ -311,6 +364,8 @@ def main():
             out.append(group_m(hint=True))
         if which == "t":
             out.append(group_s(token=True))
+        if which == "ta":
+            out.append(group_s(token=True, audit=True))
     finally:
         stop_range(proc)
     save(out)

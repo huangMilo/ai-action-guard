@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -776,6 +777,66 @@ def remap_ref(old_snapshot: Optional[Snapshot], target, new_snapshot: Optional[S
                        old_label=old_ref.label())
 
 
+# ---------------------------------------------------------------- 进程可执行名
+
+_PROCESS_NAME_CACHE: Dict[int, str] = {}
+_PROCESS_NAME_CACHE_MAX = 64
+
+
+def process_image_name(pid: int) -> str:
+    """返回 pid 对应进程的可执行文件名（小写 basename），取不到返回空串。
+
+    用途：``build_action`` 把它写进 ``metadata["ui_exe"]``，再由
+    ``token.scope_identity`` 并入 GUI 令牌作用域，堵住 pid 复用场景下把另一个
+    应用的批准蹭过来的路径。
+
+    只做只读查询，任何失败（进程已退出、权限不足、非 Windows）一律退回空串，
+    不抛异常、不阻塞执行链路；结果按 pid 缓存，缓存满时整体丢弃重来。
+    缺这个字段只会降级为"无 exe 约束"，不会放宽其他约束。
+    """
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return ""
+    if pid <= 0:
+        return ""
+    cached = _PROCESS_NAME_CACHE.get(pid)
+    if cached is not None:
+        return cached
+    name = _query_image_name(pid)
+    if len(_PROCESS_NAME_CACHE) >= _PROCESS_NAME_CACHE_MAX:
+        _PROCESS_NAME_CACHE.clear()
+    _PROCESS_NAME_CACHE[pid] = name
+    return name
+
+
+def _query_image_name(pid: int) -> str:
+    """Windows 下取进程全路径再取 basename；非 Windows 返回空串。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # PROCESS_QUERY_LIMITED_INFORMATION：权限要求最低，绝大多数进程可查
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            ok = kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size))
+            if not ok:
+                return ""
+            return os.path.basename(buf.value).strip().lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
 # ---------------------------------------------------------------- 构造 Action
 
 def build_action(
@@ -822,6 +883,7 @@ def build_action(
             need_second = True
 
     target = f"{op} {ref.label()}" if ref else f"{op} (无目标)"
+    ui_exe = process_image_name(ref.pid) if ref is not None else ""
     meta: Dict = {
         "risk_hint": risk,
         "risk_reason": reason,
@@ -835,6 +897,9 @@ def build_action(
         "ui_rect_mode": (ref.rect_mode if ref else None),
         "ui_rect_ltbr": list(ref.as_ltbr()) if ref and ref.rect else None,
     }
+    if ui_exe:
+        # 并入令牌作用域（token.scope_identity），防 pid 复用蹭批准
+        meta["ui_exe"] = ui_exe
     if zone_hit is not None:
         meta["zone_name"] = zone_hit.name
         meta["zone_rect"] = list(zone_hit.rect)
