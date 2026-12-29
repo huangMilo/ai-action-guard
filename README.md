@@ -267,6 +267,81 @@ out["steps"]          # 每步 trace，额外带 segment / seg_step / seg_total 
 
 **段边界即权限边界**：每步仍独立 `Guard.execute()`，跨段不累积授权、不复用上一段结论；会话白名单按动作身份键（`gui:{pid}:{type}:{op}:{name}`）生效，与段号无关。段间强制 `table(force=True)`，不允许拿上一段的快照继续点；段内首步允许编号定位（快照是刚取的），第 2 步起真执行模式仍禁用编号。
 
+### 确认令牌（confirm token）：一次批准，有界复用
+
+`run_segments` 解决了"切段"，但每段第一笔中风险动作仍会问人，无人值守就退化成"每段弹一次窗"。往另一个方向放宽（直接登记会话白名单）代价更大：白名单一旦登记，同类动作直到会话结束都直接 ALLOW，没有次数、没有期限、没有界面漂移约束。P16/P17 加的是中间态——**人工批准时顺手签发一张有界令牌**，把"刚才那次批准"的效力限定在：同一作用域 + 同一目标指纹 + 有限次数 + 有限寿命 + 界面未漂移，且永不覆盖 HIGH。
+
+**默认关闭**。不传 `token_policy` 时 `Guard` 不建令牌库、不加任何判定，行为与 P16 前逐字一致（灰度期回滚只需不传参）。
+
+```python
+from ai_action_guard import Guard
+from ai_action_guard.token import TokenPolicy
+
+policy = TokenPolicy(enabled=True)
+guard = Guard(confirm_gate=gate,
+              token_policy=policy,        # 开启；TokenStore 自动按 policy 建
+              token_mode="lease")         # lease = 租约（多次）/ single = 单次
+
+# GUI 链路：UiaBridge 一并接线，close() / with 退出时吊销存量令牌
+bridge = UiaBridge(token_policy=policy, token_mode="lease")
+```
+
+**CONFIRM 分支的处理顺序**（整套机制的关键，改这里等于改语义）：
+
+| 序 | 处理 |
+| --- | --- |
+| 1 | **先查令牌**：命中即 ALLOW（记 `token_consumed`、扣 1 次），不再问人 |
+| 2 | 未命中才进确认门禁；用户拒绝 / 超时 → DENY，不签发、不登记 |
+| 3 | 人工批准后尝试签发：**成功就只发令牌，不登记会话白名单** |
+| 4 | 签发失败（非人工来源 / 不可令牌化 / 已关闭）→ 退回单次批准，照旧登记白名单 |
+
+第 3 步的"不登记白名单"是硬要求：白名单在 `evaluate` 第 4 步就 ALLOW，动作根本走不到 CONFIRM，令牌永远消费不到——两套同时开等于把令牌做成摆设。
+
+**作用域 = 令牌索引**（`scope_identity()`，不可签发就不发）：
+
+| 动作类型 | 作用域 |
+| --- | --- |
+| GUI | `gui:{pid}:{control_type}:{op}:{name}`；`metadata` 带 `ui_exe` 时追加 `\|exe:{exe}` |
+| SHELL | `shell:norm:{归一化命令}`（时间戳、路径分隔符归一，避免同一命令换写法拿新令牌） |
+| 其他 | `{type}:{主路径或命令}` |
+| 无稳定身份（GUI 的 op 与控件名皆空等） | 空串 → 拒绝签发 |
+
+`ui_exe` 由 `build_action()` 从控件 pid 查进程可执行文件名自动写入（`process_image_name()`，Windows 下 `QueryFullProcessImageNameW`，查不到返回空串、不阻塞调用）。少了它只有"同 pid 同控件"一个维度，pid 回收后另一个程序占同一控件坐标就能蹭批准；补上后跨进程蹭批准直接失效。
+
+**签发 / 消费双向硬闸**（不可令牌化的动作一律逐次人工确认）：
+
+| 命中项 | 结果 |
+| --- | --- |
+| `risk == HIGH` | 签发拒 + 消费拒；`ConfirmToken.risk_cap` 构造期硬锁 MEDIUM，第二道兜底 |
+| `require_second_confirm`（敏感区域真点击） | 不可令牌化 |
+| `exfil` / `drop_file` / `obfuscated` / `decoded_command` | 不可令牌化 |
+| `wildcard_count > 0`（通配 / 批量目标） | 不可令牌化 |
+| 确认门禁非真人来源（`CallbackConfirmHandler` / `TimeoutConfirmHandler`） | 不签发，不做降级绕过 |
+| GUI 控件矩形漂移 > `drift_tolerance_px` / pid 变化 / 控件不在 | 消费拒，回退人工确认 |
+| 过期 / 次数用尽 / 已吊销 | 消费拒 |
+| 急停（killswitch）或全局熔断 | 存量令牌即时 `revoke_all()`，冷却结束不复活 |
+| `guard.close()` / UiaBridge 退出 | 全会话令牌吊销（幂等） |
+
+`TOKEN_FORBIDDEN_FLAGS` 与 `approval_blockers()` 是唯一实现，令牌与会话白名单共用同一份禁项判定，避免"白名单拦了、令牌放行"的裂缝。
+
+**策略字段**（`TokenPolicy`，均为上限而非目标）：
+
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `enabled` | `False` | 总开关 |
+| `token_ttl` | `300s` | 租约令牌寿命 |
+| `token_single_ttl` | `60s` | 单次令牌寿命 |
+| `token_max_uses` | `10` | 租约最大使用次数 |
+| `token_store_max` | `64` | 存量上限，超出按最早过期淘汰 |
+| `consume_window` / `consume_window_max` | `300s` / `30` | 消费速率窗口；窗口内超限即拒（防令牌被拿去广播重试） |
+| `drift_tolerance_px` | `24` | GUI 矩形漂移容差 |
+
+**审计与统计分流**：令牌事件不混进动作统计。写盘前统一补 `action_type` / `target` / `risk`，并带 `event`（`token_issued` / `token_consumed` / `token_revoked`）、`result="token"`、`decision="token"`；`scripts/p1_audit_stat.py` 按 `event` 分流排除，`blocked_ratio` 不被稀释。
+
+P2 靶场实测（`scripts/p2_segment_live.py ta`，令牌 + 真实文件审计）：三段六步全绿、终态 `输入=44 / 已确认:44`、`confirm_calls=1`、`session_approvals=0`、令牌 `issued=1 / consumed=2 / revoked=1 / active=0`；审计落盘 10 行 = 6 动作行 + 4 令牌事件行，`scope_exe_samples=["powershell.exe"]`（证明 `ui_exe` 在真机链路生效），统计脚本输出"记录 6 条（令牌事件 4 条已排除）"。
+
+**已知局限**：令牌库纯内存、不跨进程不落盘（刻意的：落盘等于把"本会话一次性意图"升格为长期通行证）；`ui_exe` 查不到时降级为控件级作用域（不放宽，只是少了 exe 维度）；`token_hit_ratio` / `pending_backlog` 等闸门指标尚未接入统计（P18）。
+
 ### 敏感区域矩形库 + 点击前强制二次确认
 
 元素名判级有盲区：一个名字温和的按钮，只要位置在关闭簇或系统托盘上，误点的后果一样重。P3 用**几何区域**兜这一层，只升不降。
@@ -606,6 +681,9 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 - P13 删除链路补测（`test_p13_delete_chain.py`）：`recycle()` 的 `copy_only` 分支（文件/目录保留原路径、不存在返回 `None`）与「默认仍是 move」不回退；Guard 按 `delete_strategy` 选备份策略（`copy_backup` 时执行器拿到目标、真删成功、留 1 份内容正确的副本；默认 `move` 时目标已移走）；`execute()` 消费 `isError`（真值落 `fail` 审计、`executed=False`；`isError=False` 与执行器不返回值仍算成功）；`action_for()` 对删除语义打 `copy_backup` 且不误标读工具；删除仍属 HIGH、越界仍 deny、无备份目录时两种策略均不阻断；删除后校验（假删除判 `fail` + `still_exists`、真删判 `passed`、`verify_delete=False` 关闭、注入校验器 `True/False/None` 三态、校验器抛异常记 `skipped`、`path_space=remote` 跳过、非删除动作不写该字段）
 - P2 无人值守任务切分（`test_p14_plan_segment.py` + `test_p15_segments_exec.py`）：段解析只认「≤4 步」与「done」两形态（done 与 steps 并存、空 steps 不 done、超 4 步、非对象全判不合规且不截断）、零步声明完成拒绝、受控真值词归一（`"false"` 不判真）、签名归一区分编号型与名称型目标、整段复读与首步复读、编号型目标不判复读、同目标不同值算进展、段数/总步数双上限且总步数严格不超、进度渲染不含祈使提示词；`run_segments` 多段连续执行（段间重建快照、回灌已执行动作）、段内任一步 DENY/待确认即终止并上报段号步号、不合规输出带原因纠错一次再错即停、整段复读与紧邻复读不重跑、演练模式不调用执行器且允许编号、高危意图与目标多命中整链拒绝、段内第 2 步起编号定位终止
+- P16 确认令牌纯逻辑（`test_p16_token_store.py`）：作用域身份（GUI 含 `ui_exe` 分叉、SHELL 命令归一、无身份不签发）、目标指纹、几何快照、`approval_blockers` 与白名单同源、`issue` 的 HIGH/非人工来源/通配/二次确认硬拒、`consume` 的 TTL 与次数上限、漂移超容差拒绝、吊销与 `revoke_all`、消费速率窗口超限拒绝、存量上限淘汰最早过期
+- P17 令牌接入 Guard（`test_p17_token_guard.py`）：默认关闭行为不变、批准后签发且**不**登记白名单、第二次同类动作跳过人工确认、非真人来源退回白名单、HIGH 不签发、`single` 模式用尽回退、过期回退确认、急停与全局熔断投影为 `revoke_all`、`close()` 幂等吊销、令牌事件审计键补齐
+- B3 `ui_exe` 补洞（`test_b3_uia_exe.py`）：`process_image_name()` 非法 pid / 缓存 / 当前进程 / 死 pid 降级空串、`build_action()` 有 exe 才写 `metadata["ui_exe"]`、`extra` 可覆盖、`scope_identity` 随 exe 分叉并大小写折叠、Guard 端到端「同 pid 同控件仅 exe 变化时旧令牌不命中、同 exe 仍命中、缺 exe 保持 P17 行为」
 
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
@@ -635,6 +713,7 @@ ai-action-guard/
 │   ├── killswitch.py       # 急停开关
 │   ├── uia.py              # 结构化 GUI 动作层（元素身份 / TTL / 多步计划）
 │   ├── plan_segment.py     # P2 上层任务切分（段解析 / 预算 / 复读检测）
+│   ├── token.py            # 确认令牌（作用域身份 / 指纹 / 签发消费吊销 / 内存令牌库）
 │   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
 │   ├── mcp_map.py          # MCP 工具语义 -> ActionType 映射层（P1）
 │   ├── backends/           # 真实后端通信层（P12）
@@ -655,6 +734,7 @@ ai-action-guard/
 │   ├── p1_mcp_live.py             # P1 真实 MCP server 12 例实盘
 │   ├── p1_overwrite_probe.py      # P1 覆盖语义探针（CREATE vs FILE_OVERWRITE）
 │   ├── p1_audit_stat.py           # P1 审计日志统计
+│   ├── p2_segment_live.py         # P2 靶场：段编排 + 令牌接管真机验证（s/t/ta 组）
 │   ├── p1_delete_live.py          # P1 删除链路实盘（自建真实 server，9 例 × 两组 + C 组假删除对照）
 │   └── fs_delete_server_probe.py  # 自建真实 MCP stdio server：含 delete_file/delete_path
 ├── tests/                # pytest 单元测试
@@ -683,6 +763,9 @@ ai-action-guard/
 │   │   test_p13_delete_chain.py  # P13 删除链路：回收站副本策略 + isError 落账 + 删除后校验
 │   │   test_p14_plan_segment.py  # P2 切分纯逻辑（段解析 / 预算 / 复读）
 │   │   test_p15_segments_exec.py # P2 段编排控制流（切段 / 纠错 / 防打转）
+│   │   test_p16_token_store.py   # P16 确认令牌纯逻辑（作用域 / 指纹 / 签发消费）
+│   │   test_p17_token_guard.py   # P17 令牌接入 Guard（先令牌后人工 / 不登记白名单）
+│   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
 │   └── test_guard.py    # 端到端
