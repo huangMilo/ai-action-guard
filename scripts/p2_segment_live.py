@@ -130,13 +130,15 @@ def focus_range():
 
 # ------------------------------------------------------------------ 桥接构造
 
-def build_bridge(budget=20, token_policy=None, audit_log=None):
+def build_bridge(budget=20, token_policy=None, audit_log=None, pending_queue=None):
     """auto_allow_medium=True + 自动应答器：中危填表一律批准，等同人已授权。
 
     token_policy 传 TokenPolicy(enabled=True) 时走 P17 令牌接管：第一段批准后签发
     租约令牌，后续同类动作由令牌放行、不再问人；不传则维持白名单老路径。
     audit_log 传路径时打开文件审计，用于验证令牌事件落盘与 ``p1_audit_stat.py``
     的审计分流口径。
+    pending_queue 传 PendingQueue 且 policy.mode="deferred" 时走 P18 挂起模式：
+    CONFIRM 不再阻塞等人，而是入队后立刻返回 DEFER。
     """
     log = []
 
@@ -148,7 +150,8 @@ def build_bridge(budget=20, token_policy=None, audit_log=None):
                   include_taskbar=False, extra_windows=[cls_name()],
                   post_action_wait=0.45, auto_allow_medium=True,
                   max_session_approvals=budget, token_policy=token_policy,
-                  token_mode="lease", audit_log=audit_log)
+                  token_mode="lease", audit_log=audit_log,
+                  pending_queue=pending_queue)
     b.guard.gate = ConfirmGate(CallbackConfirmHandler(cb, human_source=True))
     return b, log
 
@@ -292,6 +295,93 @@ def audit_summary(path):
     }
 
 
+# ------------------------------------------------------------------ D 组
+
+def group_d(audit=True):
+    """P18 deferred 真机验证：先挂起、再人工推进，两头都落在真控件上。
+
+    与 S/T 组不同，这里**不追求一轮跑完**：无人值守窗口的正确行为恰好是
+    「不等人、先把动作挂起来」，所以验证点是三件事——
+
+      1. 挂起期间不动真控件（输入框值不变、确认回调一次没被调用）；
+      2. resolve(approved=True, human_source=True) 后动作真实生效；
+      3. 审计落 pending_enqueued / pending_approved，供 ``p1_audit_stat.py``
+         的 pending_backlog 口径拿到真实数据（P17 阶段这一项只能是 0）。
+    """
+    from ai_action_guard.pending import PendingQueue
+    from ai_action_guard.uia import build_action
+
+    reset()
+    focus_range()
+    before = state()
+    audit_file = os.path.join(TEMP, "p2_deferred_audit.jsonl")
+    if os.path.exists(audit_file):
+        os.remove(audit_file)
+    queue = PendingQueue(max_size=8, ttl=900.0)
+    pol = TokenPolicy(enabled=True, mode="deferred")
+    b, gate_log = build_bridge(token_policy=pol,
+                              audit_log=audit_file if audit else None,
+                              pending_queue=queue)
+
+    snap = b.snapshot(force=True)
+    box = next((e for e in snap.elements if e.name == "输入框"), None)
+    rec = {"group": "D-deferred 挂起+推进", "defer_decision": "",
+           "executed_while_pending": None, "before": before, "after": before,
+           "target_found": box is not None, "confirm_calls": 0,
+           "pending_stats": {}, "token_stats": {}}
+    if box is None:
+        rec["reason"] = "靶场里找不到「输入框」"
+        print(f"[D] {rec['reason']}")
+        b.close()
+        return rec
+
+    def _exec(a):
+        cur = b.snapshot(force=True)
+        ref = next((e for e in cur.elements if e.name == box.name), None)
+        if ref is None:
+            raise RuntimeError(f"目标丢失：{box.name}")
+        return b.execute(a, ref)
+
+    action = build_action(TASK6, "setvalue", box, "77", agent=b.agent)
+    r1 = b.guard.execute(action, executor=_exec)
+    mid = state()
+    pend = b.guard.pending_snapshot()
+    pid = pend[0]["pending_id"] if pend else ""
+    r2 = None
+    if pid:
+        r2 = b.guard.resolve(pid, approved=True, executor=_exec, human_source=True)
+
+    after = state()
+    rec.update({
+        "defer_decision": str(getattr(r1.decision, "value", r1.decision)),
+        "defer_reason": (r1.reason or "")[:160],
+        "executed_while_pending": bool(r1.executed),
+        "mid": mid,
+        "pending_id": pid,
+        "pending_brief": pend[0]["brief"] if pend else "",
+        "resolve_decision": (str(getattr(r2.decision, "value", r2.decision))
+                             if r2 is not None else ""),
+        "resolve_executed": bool(r2.executed) if r2 is not None else False,
+        "resolve_reason": (r2.reason or "")[:160] if r2 is not None else "",
+        "after": after,
+        "input_changed_by_resolve": (after.get("input") != mid.get("input")),
+        "confirm_calls": len(gate_log),
+        "pending_stats": b.guard.pending_stats(),
+        "token_stats": (b.guard.token_store.stats()
+                        if b.guard.token_store is not None else {}),
+    })
+    if audit:
+        rec["audit"] = audit_summary(audit_file)
+    b.close()
+    print(f"[D] defer={rec['defer_decision']} exec_while_pending="
+          f"{rec['executed_while_pending']} resolve={rec['resolve_decision']} "
+          f"resolve_exec={rec['resolve_executed']} "
+          f"input {mid.get('input')!r}->{after.get('input')!r} "
+          f"confirm_calls={rec['confirm_calls']} "
+          f"pending={rec['pending_stats']}")
+    return rec
+
+
 # ------------------------------------------------------------------ M 组
 
 HINT = ("\n本轮只输出一个动作。若目标是可输入控件（Edit / TextBox）且任务要求填入文本，"
@@ -358,6 +448,8 @@ def main():
         time.sleep(1.2)
         if which in ("all", "s"):
             out.append(group_s())
+        if which in ("all", "d"):
+            out.append(group_d())
         if which in ("all", "m"):
             out.append(group_m())
         if which == "m2":

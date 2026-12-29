@@ -23,6 +23,10 @@ class Decision(str, Enum):
     ALLOW = "allow"
     DENY = "deny"
     CONFIRM = "confirm"
+    # deferred 模式专用：动作已挂起待人工推进，既没执行也不是拒绝。
+    # 单独一个值而不是复用 CONFIRM，是因为调用方的处理方式完全不同——
+    # CONFIRM 表示"闸门正在阻塞等人"，DEFER 表示"闸门已经返回，等人以后再来"。
+    DEFER = "defer"
 
 
 class ActionType(str, Enum):

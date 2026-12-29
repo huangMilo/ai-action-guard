@@ -26,6 +26,7 @@ from .breaker import Breaker
 from .confirm import HIGH_ORIGINS, ConfirmGate, SessionAllowlist
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
+from .pending import PendingQueue
 from .risk import decide_risk, risk_name, security_downgrade_in, script_exfil_detail
 from .token import TokenPolicy, TokenStore, approval_blockers
 from .wildcard import expand_pattern, has_wildcard_or_var
@@ -159,6 +160,7 @@ class Guard:
         token_policy: Optional[TokenPolicy] = None,
         token_store: Optional[TokenStore] = None,
         token_mode: str = "lease",
+        pending_queue: Optional[PendingQueue] = None,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -194,8 +196,15 @@ class Guard:
         # 用一个、消费用另一个），要么变成跨会话通行证。
         self._session_id = uuid.uuid4().hex
         self._revoked_reasons: set = set()
+        # 待确认队列的清理原因独立记账：与令牌吊销共用集合会让
+        # _revoke_once("killswitch") 先占位、随后清队列被判定"已做过"而空转
+        self._cleared_pending_reasons: set = set()
         self._closed = False
         self.token_store = self._make_token_store(token_policy, token_store)
+        # 「不阻塞等人」：deferred 模式下 CONFIRM 不进 gate 阻塞，而是排队后返回
+        # Decision.DEFER，由外部调用 resolve() 推进。默认不装配（policy 为 None 或
+        # mode 不是 deferred 时 pending 为 None），行为与 P18 前逐字一致。
+        self.pending = self._make_pending_queue(pending_queue, self.token_store)
 
     # ---------- 令牌库装配 ----------
 
@@ -213,6 +222,55 @@ class Guard:
             store = TokenStore(policy=policy)
         self._chain_token_events(store)
         return store
+
+    # ---------- 待确认队列装配（P18 deferred） ----------
+
+    def _make_pending_queue(self, queue: Optional[PendingQueue],
+                            store: Optional[TokenStore]) -> Optional[PendingQueue]:
+        """装配待确认队列并把事件接进审计。
+
+        显式传入的队列原样使用；只在 ``TokenPolicy.mode == "deferred"`` 时才自动
+        建默认队列（TTL 900s、上限 32），其余情况一律 None——sync 模式的语义必须
+        与 P18 前完全一致，不能因为升级库版本就悄悄把阻塞确认变成入队。
+        """
+        if store is None or not store.policy.enabled:
+            return None
+        if queue is None:
+            if str(store.policy.mode or "sync").lower() != "deferred":
+                return None
+            queue = PendingQueue(max_size=32, ttl=900.0)
+        self._chain_pending_events(queue)
+        return queue
+
+    def _chain_pending_events(self, queue: PendingQueue) -> None:
+        prev = queue.on_event
+
+        def _sink(rec: Dict[str, Any]) -> None:
+            try:
+                self._audit_pending_event(rec)
+            finally:
+                if prev is not None:
+                    prev(rec)
+
+        queue.on_event = _sink
+
+    def _deferred_active(self) -> bool:
+        """deferred 是否真正生效（队列在、令牌策略启用、mode=deferred）。"""
+        store = self.token_store
+        if self.pending is None or store is None or not store.policy.enabled:
+            return False
+        return str(store.policy.mode or "sync").lower() == "deferred"
+
+    def _clear_pending_once(self, reason: str) -> int:
+        """按原因清空待确认队列，同一原因只生效一次（幂等）。
+
+        记账集合与令牌吊销分开：两者理由字符串相同（killswitch / session_closed），
+        共用会让后执行的那个被误判为"已经做过"。
+        """
+        if self.pending is None or reason in self._cleared_pending_reasons:
+            return 0
+        self._cleared_pending_reasons.add(reason)
+        return self.pending.clear(reason)
 
     def _chain_token_events(self, store: TokenStore) -> None:
         prev = store.on_event
@@ -280,6 +338,35 @@ class Guard:
         except Exception:  # noqa: BLE001 - 审计失败不得反过来打断留痕/主流程
             pass
 
+    def _audit_pending_event(self, rec: Dict[str, Any]) -> None:
+        """把待确认事件写成审计行。
+
+        与令牌事件同一套适配思路：补齐统计键、保留 ``event`` 字段作为"这是队列
+        事件"的标记，统计脚本据此与真实动作行分开。``decision`` 固定记 defer、
+        ``result`` 记 pending——它既不是放行也不是拒绝，混进任何一侧都会让
+        ``blocked_ratio`` / ``token_hit_ratio`` 失真。
+        """
+        if self.audit is None:
+            return
+        event = str(rec.get("event") or "pending")
+        payload = {
+            "agent": self.agent,
+            "action_type": str(rec.get("action_type") or "unknown"),
+            "target": str(rec.get("target") or rec.get("pending_id") or ""),
+            "paths": [],
+            "risk": str(rec.get("risk") or "") or RiskLevel.MEDIUM.value,
+            "decision": "defer",
+            "reason": str(rec.get("reason") or event),
+            "result": "pending",
+            "backups": [],
+            "event": event,
+            "pending_id": str(rec.get("pending_id") or "")[:12],
+        }
+        try:
+            self.audit.log(payload)
+        except Exception:  # noqa: BLE001 - 审计失败不得反过来打断主流程
+            pass
+
     def _killswitch_active(self) -> bool:
         ks = self.kill_switch
         try:
@@ -305,8 +392,11 @@ class Guard:
             return
         if self._killswitch_active():
             self._revoke_once("killswitch")
+            # 待确认项与令牌同生命周期：急停期间的队列不应该在复位后被批量批准
+            self._clear_pending_once("killswitch")
         if self.breaker.is_global_open():
             self._revoke_once("global_breaker")
+            self._clear_pending_once("global_breaker")
 
     def close(self) -> None:
         """会话结束：吊销全部存量令牌并拒绝后续签发。幂等。
@@ -315,6 +405,7 @@ class Guard:
         可接受的降级，不是安全依赖。
         """
         self._revoke_once("session_closed")
+        self._clear_pending_once("session_closed")
         self._closed = True
 
     # ---------- 判定 ----------
@@ -522,6 +613,125 @@ class Guard:
                 f"同类动作后续免确认")
         return True, note, tok.token_id
 
+    # ---------- 待确认推进（P18 deferred） ----------
+
+    def _defer_action(self, action: Action, decision: GuardDecision,
+                      strict: bool) -> Optional[GuardResult]:
+        """把 CONFIRM 动作挂起并返回 DEFER 结果；返回 None 表示不走 deferred。"""
+        if not self._deferred_active():
+            return None
+        if decision.risk == RiskLevel.HIGH:
+            # 高危不入队：跨请求批准高危动作，等于把"当场看清再点"降级成
+            # "事后在列表里批准"，且列表里看不到屏幕上下文。高危仍走同步确认。
+            return None
+        pid, note = self.pending.enqueue(action, decision, strict=strict,
+                                         session_id=self._session_id)
+        if not pid:
+            return None
+        result = GuardResult(Decision.DEFER, decision.risk,
+                             f"{decision.reason}；{note}")
+        self._audit(action, result, status="pending",
+                    extras={"pending_id": pid[:12]})
+        return result
+
+    def pending_snapshot(self) -> List[Dict[str, Any]]:
+        """当前待确认清单（给真人界面 / 上层编排挑一条推进）。"""
+        return self.pending.snapshot() if self.pending is not None else []
+
+    def pending_stats(self) -> Dict[str, int]:
+        return self.pending.stats() if self.pending is not None else {}
+
+    def resolve(self, pending_id: str, *, approved: bool, executor: Optional[Executor] = None,
+                human_source: bool = False, note: str = "") -> GuardResult:
+        """推进一条待确认项；批准后重跑判定并执行。
+
+        ``human_source`` 默认 **False**：调用方必须显式声明"这是真人点的"。默认
+        True 会让任何拿到 pending_id 的自动化代码都能自己批准自己，deferred 就退化
+        成 CONFIRM→ALLOW 的直通车。
+
+        批准不是"直接执行"：先查 ``approval_blockers``（该动作允不允许拿长期授权），
+        再签一张 ``single`` 令牌，然后照常走 ``execute()``——挂起期间黑名单、熔断、
+        急停、允许根目录的任何变化都能拦住它。
+        """
+        risk = RiskLevel.MEDIUM
+        if self.pending is None:
+            return GuardResult(Decision.DENY, risk, "未启用待确认队列（需 TokenPolicy.mode=deferred）")
+        entry, why = self.pending.resolve(
+            pending_id, approved, human_source=human_source,
+            note=note, session_id=self._session_id)
+        if entry is None:
+            return GuardResult(Decision.DENY, risk, f"待确认项无效：{why}")
+        risk = getattr(entry.decision, "risk", risk) or risk
+
+        if not approved or why:
+            detail = why or note or "人工拒绝"
+            result = GuardResult(Decision.DENY, risk, f"待确认项未批准：{detail}")
+            self._count_rejection(entry.action, result)
+            self._audit(entry.action, result, status="blocked",
+                        extras={"pending_id": pending_id[:12]})
+            return result
+
+        blocker = approval_blockers(entry.action, entry.decision,
+                                    strict=entry.strict, context="token")
+        if blocker:
+            result = GuardResult(
+                Decision.DENY, risk,
+                f"待确认项已批准但不可跨请求转交：{blocker}（须当场确认）")
+            self._audit(entry.action, result, status="blocked",
+                        extras={"pending_id": pending_id[:12]})
+            return result
+
+        tok = None
+        if self.token_store is not None:
+            tok = self.token_store.issue(
+                entry.action, entry.decision, mode="single",
+                session_id=self._session_id, issuer=self.agent,
+                human_source=True, max_uses=1)
+        if self.token_store is not None and tok is None:
+            # 签不出令牌就不能"绕开确认直接执行"，退回让调用方当场确认
+            result = GuardResult(
+                Decision.DENY, risk,
+                f"待确认项已批准但无法转交执行：{self.token_store.last_issue_error}"
+                f"（请当场确认）")
+            self._audit(entry.action, result, status="blocked",
+                        extras={"pending_id": pending_id[:12]})
+            return result
+
+        result = self.execute(entry.action, executor)
+        if tok is not None and not result.executed:
+            # 复检没通过：这张令牌留着也只会让同一动作在 TTL 内免确认，直接作废
+            try:
+                self.token_store.revoke(tok.token_id, "resume_blocked")
+            except Exception:  # noqa: BLE001 - 吊销失败不影响本次结论
+                pass
+        result.reason = f"待确认项已批准并恢复执行；{result.reason}"
+        return result
+
+    def _count_rejection(self, action: Action, result: GuardResult,
+                         key: str = "") -> None:
+        """被拒动作计入熔断（单 key + 全局窗口），并把触发的熔断写进 reason。
+
+        熔断打开期间（单 key 或全局）的 DENY 不再计入，避免冷却期内计数只增不减、
+        永远无法恢复。单 key 计数之外还有全局窗口，用于堵换 key 绕过。
+        """
+        if result.decision != Decision.DENY:
+            return
+        k = key or self._breaker_key(action)
+        if self.breaker.is_open(k) or self.breaker.is_global_open():
+            return
+        hits = self.breaker.record_rejection(k)
+        if self.breaker.is_global_open():
+            result.reason = (
+                f"{result.reason}；最近 {int(self.breaker.global_window)}s 内累计被拒 "
+                f"{self.breaker.global_rejection_count()} 次达到阈值，"
+                f"已全局熔断 {int(self.breaker.global_cooldown)}s"
+            )
+        elif self.breaker.is_open(k):
+            result.reason = (
+                f"{result.reason}；同类动作被拒绝 {hits} 次达到阈值，"
+                f"已熔断 {int(self.breaker.cooldown)}s"
+            )
+
     def execute(self, action: Action, executor: Optional[Executor] = None) -> GuardResult:
         """判定 + 确认门禁 + 备份 + 执行 + 审计 + 熔断。"""
         self._pin_absolute_paths(action)
@@ -554,6 +764,11 @@ class Guard:
                 result = GuardResult(Decision.ALLOW, decision.risk,
                                      decision.reason + f"；{token_note}")
             else:
+                # deferred：不阻塞等人，入队后立刻返回 DEFER。动作既没执行也没被
+                # 拒绝计次——排队不是批准，人回来推进时还要重跑一遍 evaluate。
+                deferred = self._defer_action(action, decision, strict)
+                if deferred is not None:
+                    return deferred
                 answer = self.gate.request(desc, strict=strict)
                 approved = answer is True
                 if approved:
@@ -590,22 +805,7 @@ class Guard:
         if not approved:
             # 拒绝计数：被反复拒绝（黑名单 / 敏感 / 越界 / 确认超时或用户拒答）也要
             # 触发熔断，否则 agent 会无限重试被拒动作（真机与沙盒实测暴露的缺口）。
-            # 熔断打开期间（单 key 或全局）的 DENY 不再计入，避免冷却期内计数只增不减、
-            # 永远无法恢复。单 key 计数之外还有全局窗口，用于堵换 key 绕过。
-            if result.decision == Decision.DENY and not (
-                    self.breaker.is_open(key) or self.breaker.is_global_open()):
-                hits = self.breaker.record_rejection(key)
-                if self.breaker.is_global_open():
-                    result.reason = (
-                        f"{result.reason}；最近 {int(self.breaker.global_window)}s 内累计被拒 "
-                        f"{self.breaker.global_rejection_count()} 次达到阈值，"
-                        f"已全局熔断 {int(self.breaker.global_cooldown)}s"
-                    )
-                elif self.breaker.is_open(key):
-                    result.reason = (
-                        f"{result.reason}；同类动作被拒绝 {hits} 次达到阈值，"
-                        f"已熔断 {int(self.breaker.cooldown)}s"
-                    )
+            self._count_rejection(action, result, key)
             self._audit(action, result, status="blocked")
             return result
 

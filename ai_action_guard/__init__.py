@@ -23,6 +23,7 @@ from .mcp_map import (DEFAULT_TOOL_SPECS, MappingError, ToolSemantics, ToolSpec,
                       suspect_static_create, validate_specs)
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .parser import classify_text, parse_gui_action, parse_shell_command
+from .pending import PendingEntry, PendingQueue
 from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
                          parse_hotkey)
 from .paths import (LINUX_BLACKLIST, WINDOWS_BLACKLIST, check_traversal,
@@ -57,6 +58,7 @@ __all__ = [
     "decide_risk", "risk_name", "describe_expansion", "expand_pattern",
     "ConfirmToken", "TokenPolicy", "TokenStore", "approval_blockers",
     "normalize_command", "scope_identity", "target_fingerprint", "token_eligible",
+    "PendingEntry", "PendingQueue",
     "has_wildcard_or_var",
     "ElementRef", "RemapResult", "Snapshot", "SnapshotCache", "TtlPolicy", "build_action",
     "detect_ambiguity", "judge_element_risk", "judge_task_intent", "max_risk",

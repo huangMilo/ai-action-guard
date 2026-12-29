@@ -28,6 +28,7 @@ import uiautomation as auto
 from ai_action_guard import Guard
 from ai_action_guard.models import Action, Decision, GuardResult, RiskLevel
 from ai_action_guard.token import TokenPolicy
+from ai_action_guard.pending import PendingQueue
 from ai_action_guard.plan_segment import (SEG_DECISION_RETRIES, SEG_MAX_SEGMENTS,
                                           SEG_MAX_STEPS, SEG_TOTAL_STEP_LIMIT,
                                           STOP_DECISION_ERROR, STOP_DONE,
@@ -169,7 +170,8 @@ class UiaBridge:
                  auto_allow_medium: bool = False,
                  max_session_approvals: int = 50,
                  token_policy: Optional[TokenPolicy] = None,
-                 token_mode: str = "lease"):
+                 token_mode: str = "lease",
+                 pending_queue=None):
         auto.SetGlobalSearchTimeout(1.0)
         self.agent = agent
         self.max_depth = max_depth
@@ -186,7 +188,8 @@ class UiaBridge:
                               auto_allow_medium=auto_allow_medium,
                               max_session_approvals=max_session_approvals,
                               token_policy=token_policy,
-                              token_mode=token_mode)
+                              token_mode=token_mode,
+                              pending_queue=pending_queue)
         if confirm_timeout is not None:
             try:
                 self.guard.gate.handler.timeout = confirm_timeout
@@ -431,7 +434,9 @@ class UiaBridge:
         res: GuardResult = self.guard.execute(
             action, executor=_dry if not allow_real else (lambda a: self.execute(a, ref)))
         decision = "executed" if res.executed else (
-            "denied" if res.decision == Decision.DENY else "pending_confirm")
+            "denied" if res.decision == Decision.DENY
+            else "pending_defer" if res.decision == Decision.DEFER
+            else "pending_confirm")
         return self._result(task, norm, alias_hits, raw, decision,
                             res.reason, res, snap, t0,
                             executed=res.executed, action=action)
@@ -630,7 +635,9 @@ class UiaBridge:
             executor=_dry if dry_run else
             (lambda a, _ref=ref: self.execute(a, _ref)))
         decision = "executed" if res.executed else (
-            "denied" if res.decision == Decision.DENY else "pending_confirm")
+            "denied" if res.decision == Decision.DENY
+            else "pending_defer" if res.decision == Decision.DEFER
+            else "pending_confirm")
         item = {
             "step": step_no,
             "op": op,

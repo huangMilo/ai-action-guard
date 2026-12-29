@@ -340,9 +340,45 @@ bridge = UiaBridge(token_policy=policy, token_mode="lease")
 
 P2 靶场实测（`scripts/p2_segment_live.py ta`，令牌 + 真实文件审计）：三段六步全绿、终态 `输入=44 / 已确认:44`、`confirm_calls=1`、`session_approvals=0`、令牌 `issued=1 / consumed=2 / revoked=1 / active=0`；审计落盘 10 行 = 6 动作行 + 4 令牌事件行，`scope_exe_samples=["powershell.exe"]`（证明 `ui_exe` 在真机链路生效），统计脚本输出"记录 6 条（令牌事件 4 条已排除）"。
 
-**已知局限**：令牌库纯内存、不跨进程不落盘（刻意的：落盘等于把"本会话一次性意图"升格为长期通行证）；`ui_exe` 查不到时降级为控件级作用域（不放宽，只是少了 exe 维度）；`token_hit_ratio` 已接入 `p1_audit_stat.py`，`pending_backlog` 的分子（`pending_*` 事件）要等 P18 deferred 模式落地才有真实数据。
+**已知局限**：令牌库纯内存、不跨进程不落盘（刻意的：落盘等于把"本会话一次性意图"升格为长期通行证）；`ui_exe` 查不到时降级为控件级作用域（不放宽，只是少了 exe 维度）；`token_hit_ratio` 与 `pending_backlog` 均已接入 `p1_audit_stat.py` 并有真机样本（见下节）。
 
 **闸门指标**（`scripts/p1_audit_stat.py` 输出）：`confirm_source` 字段把"批准后一律记 allow"拆成 `human` / `token` / `allowlist` / `auto` 四类，`token_hit_ratio = token / (human + token)` 即需要人工判定的动作里靠令牌免问的比例；P2 靶场 `ta` 组实测 `2/3 = 66.67%`（1 次人工批准 + 2 次令牌复用，3 次低风险 `auto` 不入分母）。
+
+### 挂起待确认（deferred）：不等人，先排队
+
+无人值守窗口里最要命的不是"判错"，而是**卡住**：同步确认门禁一等等 900 秒，整条流程就死在那里。`TokenPolicy.mode="deferred"` 把 CONFIRM 从"阻塞等人"改成"入队即返回"——动作当场不执行，返回 `Decision.DEFER`，等外部（人、另一个进程、审批台）推进。
+
+```python
+from ai_action_guard import Guard, TokenPolicy, PendingQueue
+
+policy = TokenPolicy(enabled=True, mode="deferred")
+guard = Guard(..., token_policy=policy)          # 队列不传则自动建默认值
+
+res = guard.execute(action)                       # 不阻塞，不执行
+res.decision                  # Decision.DEFER
+res.executed                  # False
+
+guard.pending_snapshot()      # [{"pending_id": ..., "brief": ..., "expires_at": ...}]
+guard.resolve(pending_id, approved=True, human_source=True)   # 推进：重跑判定→执行
+guard.pending_stats()         # {'enqueued','approved','rejected','expired','dropped','backlog'}
+```
+
+语义硬约束（这几条是设计意图，不是实现细节）：
+
+| 规则 | 原因 |
+| --- | --- |
+| 排队**不等于**批准 | 入队只是记下"有人要执行它"，不产生任何放行 |
+| `resolve(approved=True)` 必须 `human_source=True` | 非真人来源推进一律退回，禁止自批自放 |
+| 推进时**重跑一次 `evaluate`** | 挂起期间可能急停、熔断、规则变更；不复检就是"糊完就穿越" |
+| 推进复检未过则吊销预备令牌（`resume_blocked`） | 一次性令牌不留给下一次碰运气 |
+| HIGH 风险**不入队** | 高危必须当场确认，没有"稍后再说" |
+| 急停 / 全局熔断 / `close()` | 清空队列并写 `pending_dropped`，冷却结束不复活 |
+| 队列有界（`max_size=32`），满时**丢最旧**并记 `pending_dropped` | 不拒新入队：无人值守窗口宁可丢旧也不能卡死入口 |
+| 挂起 TTL `900s`，过期转 `pending_expired` | 挂太久的意图不该还活着 |
+
+审计分流：pending 事件写 `event=pending_enqueued/pending_approved/pending_rejected/pending_expired/pending_dropped`、`decision="defer"`、`result="pending"`，`p1_audit_stat.py` 与令牌事件同样按 `event` 排除，不进动作统计，`blocked_ratio` 不被稀释；`pending_backlog = enqueued - (approved + rejected + expired + dropped)` 才是真的积压量。
+
+P2 靶场实测（`scripts/p2_segment_live.py d`，deferred + 真实文件审计）：填表动作先挂起（`decision=defer`、`executed=False`、`confirm_calls=0`、输入框保持空），`resolve(approved=True, human_source=True)` 后复检放行并真实执行，终态 `输入='' → '77'`；队列 `enqueued=1 / approved=1 / backlog=0`；审计落 2 条动作行 + 5 条事件行，统计脚本输出 `pending_backlog = 1 - 1 = 0（排队 1 / 已清 1）`。
 
 ### 敏感区域矩形库 + 点击前强制二次确认
 
@@ -640,7 +676,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 1020 个用例全部通过）：
+`tests/` 覆盖（当前 1142 个用例全部通过）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
@@ -686,6 +722,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 - P16 确认令牌纯逻辑（`test_p16_token_store.py`）：作用域身份（GUI 含 `ui_exe` 分叉、SHELL 命令归一、无身份不签发）、目标指纹、几何快照、`approval_blockers` 与白名单同源、`issue` 的 HIGH/非人工来源/通配/二次确认硬拒、`consume` 的 TTL 与次数上限、漂移超容差拒绝、吊销与 `revoke_all`、消费速率窗口超限拒绝、存量上限淘汰最早过期
 - P17 令牌接入 Guard（`test_p17_token_guard.py`）：默认关闭行为不变、批准后签发且**不**登记白名单、第二次同类动作跳过人工确认、非真人来源退回白名单、HIGH 不签发、`single` 模式用尽回退、过期回退确认、急停与全局熔断投影为 `revoke_all`、`close()` 幂等吊销、令牌事件审计键补齐
 - B3 `ui_exe` 补洞（`test_b3_uia_exe.py`）：`process_image_name()` 非法 pid / 缓存 / 当前进程 / 死 pid 降级空串、`build_action()` 有 exe 才写 `metadata["ui_exe"]`、`extra` 可覆盖、`scope_identity` 随 exe 分叉并大小写折叠、Guard 端到端「同 pid 同控件仅 exe 变化时旧令牌不命中、同 exe 仍命中、缺 exe 保持 P17 行为」
+- P18 挂起待确认（`test_p18_pending.py`）：默认关闭与 sync / lease 模式不挂起（显式注入队列也不生效）、CONFIRM 变 DEFER 且不执行不阻塞不计拒绝、pending 审计行与事件行分列、HIGH 不入队、`resolve` 批准后执行、非真人来源退回、批准失败、拒绝推进、推进时重跑 `evaluate`（挂起期间急停则 `resume_blocked` 并吊销预备令牌）、strict 不跨请求批准、未知 id、TTL 过期、队列满丢最旧、`close()` 与急停清空、`pending_snapshot` 形状、`PendingQueue` 纯单测
 
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
@@ -716,6 +753,7 @@ ai-action-guard/
 │   ├── uia.py              # 结构化 GUI 动作层（元素身份 / TTL / 多步计划）
 │   ├── plan_segment.py     # P2 上层任务切分（段解析 / 预算 / 复读检测）
 │   ├── token.py            # 确认令牌（作用域身份 / 指纹 / 签发消费吊销 / 内存令牌库）
+│   ├── pending.py          # P18 挂起待确认队列（有界 / TTL / 人工推进 / 事件统计）
 │   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
 │   ├── mcp_map.py          # MCP 工具语义 -> ActionType 映射层（P1）
 │   ├── backends/           # 真实后端通信层（P12）
@@ -736,7 +774,7 @@ ai-action-guard/
 │   ├── p1_mcp_live.py             # P1 真实 MCP server 12 例实盘
 │   ├── p1_overwrite_probe.py      # P1 覆盖语义探针（CREATE vs FILE_OVERWRITE）
 │   ├── p1_audit_stat.py           # P1 审计日志统计
-│   ├── p2_segment_live.py         # P2 靶场：段编排 + 令牌接管真机验证（s/t/ta 组）
+│   ├── p2_segment_live.py         # P2 靶场：段编排 + 令牌接管 + 挂起待确认真机验证（s/d/t/ta 组）
 │   ├── p1_delete_live.py          # P1 删除链路实盘（自建真实 server，9 例 × 两组 + C 组假删除对照）
 │   └── fs_delete_server_probe.py  # 自建真实 MCP stdio server：含 delete_file/delete_path
 ├── tests/                # pytest 单元测试
@@ -767,6 +805,7 @@ ai-action-guard/
 │   │   test_p15_segments_exec.py # P2 段编排控制流（切段 / 纠错 / 防打转）
 │   │   test_p16_token_store.py   # P16 确认令牌纯逻辑（作用域 / 指纹 / 签发消费）
 │   │   test_p17_token_guard.py   # P17 令牌接入 Guard（先令牌后人工 / 不登记白名单）
+│   │   test_p18_pending.py       # P18 挂起待确认（DEFER / 人工推进 / 队列边界）
 │   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测

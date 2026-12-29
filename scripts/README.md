@@ -49,7 +49,13 @@ python scripts\p1_mcp_live.py
 | `p1_audit_stat.py` | 审计日志统计：UTF-8 合法性、decision/risk/result 分布、阻塞原因 | 仅终端输出 |
 | `p1_delete_live.py` | **删除链路实盘**：9 例删除接 Guard，A 组拒高危 / B 组批高危 / C 组假删除执行器对照 / E 组系统回收站对照；走 `action_for()` 推荐写法 | `temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl` |
 | `fs_delete_server_probe.py` | 自建真实 MCP stdio server（7 工具，含 `delete_file` / `delete_path` 永久删除与 `delete_file_recycle` / `delete_path_recycle` 系统回收站删除），供上一条脚本拉起 | 无（被当作子进程） |
-| `p2_segment_live.py` | **P2 靶场真机**（会拉起 PowerShell 靶场窗口并真实点击）：`s` 脚本三段 / `m`/`m2` 多步 / `t` 令牌接管 / `ta` 令牌 + 真实文件审计 | `temp\p2_segment_live.json`；`ta` 组另落 `temp\p2_segment_audit.jsonl` |
+| `p2_segment_live.py` | **P2 靶场真机**（会拉起 PowerShell 靶场窗口并真实点击）：`s` 脚本三段 / `d` 挂起待确认（deferred 入队 + 人工推进） / `m`/`m2` 多步 / `t` 令牌接管 / `ta` 令牌 + 真实文件审计 | `temp\p2_segment_live.json`；`ta` 组另落 `temp\p2_segment_audit.jsonl`，`d` 组另落 `temp\p2_deferred_audit.jsonl` |
+
+`p2_segment_live.py d`（P18 deferred）：填表动作先挂起（`decision=defer`、`executed=False`、
+`confirm_calls=0`、输入框保持空），`resolve(approved=True, human_source=True)` 后复检放行并真实执行，
+终态 `输入='' → '77'`，队列 `enqueued=1 / approved=1 / backlog=0`；配
+`p1_audit_stat.py temp\p2_deferred_audit.jsonl` 输出 `pending_backlog = 1 - 1 = 0`、
+`token_hit_ratio = 1/1`。
 
 ## 预期结果（2026-12-28 实测基线）
 
