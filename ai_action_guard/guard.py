@@ -21,6 +21,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .audit import AuditLogger
+from .audit_witness import DEFAULT_EVERY, AuditWitness, FileWitnessSink
 from .backup import BackupManager
 from .breaker import Breaker
 from .confirm import HIGH_ORIGINS, ConfirmGate, SessionAllowlist
@@ -161,11 +162,27 @@ class Guard:
         token_store: Optional[TokenStore] = None,
         token_mode: str = "lease",
         pending_queue: Optional[PendingQueue] = None,
+        audit_chain: bool = False,
+        audit_witness: Any = None,
+        witness_every: int = DEFAULT_EVERY,
     ):
         self.agent = agent
         self.platform_name = platform_name
         self.allowed_roots = allowed_roots
-        self.audit = AuditLogger(audit_log) if audit_log else None
+        # P19：链与见证都默认关闭，行为与加固前逐字一致，由调用方显式开启。
+        # ``audit_witness`` 三态：None=不启用；True=自动在审计文件旁建
+        # ``<audit_log>.witness``；传 AuditWitness 实例=用调用方的落点（便于
+        # 走事件日志或在测试里注入内存 sink）。
+        witness = None
+        if audit_log:
+            if audit_witness is True:
+                witness = AuditWitness(
+                    FileWitnessSink(f"{audit_log}.witness"), every=witness_every)
+            elif audit_witness:
+                witness = audit_witness
+        self.audit_witness = witness
+        self.audit = (AuditLogger(audit_log, chain=audit_chain, witness=witness)
+                      if audit_log else None)
         self.backup = BackupManager(backup_dir) if backup_dir else None
         self.gate = confirm_gate or ConfirmGate()
         self.allowlist = allowlist or SessionAllowlist()
@@ -809,6 +826,11 @@ class Guard:
             self._audit(action, result, status="blocked")
             return result
 
+        # P19 事实回填（intent）：决策已定、动作还没落地，此刻记下"声称要做什么"。
+        # 决策阶段写的 target/paths 是模型说的，不是现场事实——把它和执行后实测的
+        # observed 分开存，审计才有对账依据。
+        intent = self._collect_intent(action)
+
         # 执行前备份 / 通用快照
         if self.backup is not None:
             backups.extend(self._file_backups(action))
@@ -838,23 +860,119 @@ class Guard:
         except Exception as exc:  # noqa: BLE001
             exec_error = exc
 
+        # P19 事实回填（observed）：执行后实测现场，与 intent 对账。这一步必须在
+        # 执行之后、落审计之前——审计一旦写入就是事后证据，先写 intent 不写
+        # observed，等于把"模型说成了"当成"真的成了"。
+        observed = self._collect_observed(action, exec_error)
+        mismatch = self._collect_mismatch(action, observed, exec_error)
+        if mismatch:
+            result.reason = f"{result.reason}；事实回填不一致: {mismatch}"
+
         if exec_error is None:
-            self.breaker.record_success(key)
+            if mismatch:
+                # 假成功比报错更危险：执行器说成了、现场没变，调用方会误以为任务
+                # 已推进。按失败计入熔断，别让这类动作靠"看起来很顺"累积成功数。
+                self.breaker.record_failure(key)
+            else:
+                self.breaker.record_success(key)
             result.executed = True
-            self._audit(action, result, status="ok", backups=backups,
-                        extras=self._audit_extras(verify_note, token_id, confirm_source))
+            status = "ok"
         else:
             self.breaker.record_failure(key)
             result.reason = f"执行失败: {exec_error}"
-            self._audit(action, result, status="fail", backups=backups,
-                        extras=self._audit_extras(verify_note, token_id, confirm_source))
+            status = "fail"
+        self._audit(action, result, status=status, backups=backups,
+                    extras=self._audit_extras(verify_note, token_id,
+                                              confirm_source, intent, observed,
+                                              mismatch))
         result.backups = backups
         return result
+
+    # ---------- P19 事实回填 ----------
+
+    #: 有本机可探事实的动作类型。其余类型（shell / gui / 进程 / 注册表 / 服务 /
+    #: 格式化）执行后的"事实"没有可靠的本机观测面，宁可不记，也不硬造结论。
+    _OBSERVABLE_TYPES = frozenset({
+        ActionType.FILE_DELETE, ActionType.CREATE, ActionType.FILE_OVERWRITE,
+        ActionType.FILE_MOVE, ActionType.FILE_RENAME,
+    })
+
+    @staticmethod
+    def _observable_paths(action: Action) -> List[str]:
+        """取出可用于事后探测的路径：跳过通配符与远程路径空间。
+
+        远程/容器 server 的路径空间与本机不一致（同 ``_verify_delete`` 的理由），
+        本机 ``os.path.exists`` 探出来的结论会误导，直接不采。
+        """
+        if (action.metadata or {}).get("path_space") == "remote":
+            return []
+        out: List[str] = []
+        for p in action.paths:
+            if not p or any(ch in p for ch in "*?$%"):
+                continue
+            out.append(p)
+        return out
+
+    def _collect_intent(self, action: Action) -> Optional[Dict[str, Any]]:
+        """决策已定、动作未落地时，记下"声称要做的事"。"""
+        if action.type not in self._OBSERVABLE_TYPES:
+            return None
+        paths = self._observable_paths(action)
+        if not paths:
+            return None
+        return {
+            "action_type": action.type.value,
+            "target": action.target or action.primary_path() or action.command,
+            "paths": list(paths),
+            "path_count": len(paths),
+        }
+
+    def _collect_observed(self, action: Action,
+                          exec_error: Optional[BaseException]) -> Optional[Dict[str, Any]]:
+        """执行后实测现场，作为与 ``intent`` 对账的事实依据。"""
+        if action.type not in self._OBSERVABLE_TYPES:
+            return None
+        paths = self._observable_paths(action)
+        if not paths:
+            return None
+        present = [p for p in paths if os.path.exists(p)]
+        return {
+            "executed": exec_error is None,
+            "paths_total": len(paths),
+            "paths_present": len(present),
+        }
+
+    def _collect_mismatch(self, action: Action,
+                          observed: Optional[Dict[str, Any]],
+                          exec_error: Optional[BaseException]) -> str:
+        """intent 与 observed 冲突的原因；空串表示一致或无法判定。
+
+        只判两类能确定的偏离：
+
+        - 删除类执行器报成功、目标却还在（``verify_delete=False`` 时靠它兜底）；
+        - 创建/覆盖类报成功、目标却不存在。
+
+        移动/重命名只采 ``observed`` 不判——它们成功的语义本就是"原路径消失"，
+        按存在性判会稳定误报。
+        """
+        if not observed or exec_error is not None:
+            return ""
+        total = int(observed.get("paths_total") or 0)
+        present = int(observed.get("paths_present") or 0)
+        if action.type == ActionType.FILE_DELETE and present > 0:
+            return f"声称已删除，但 {present}/{total} 个目标仍存在"
+        if (action.type in (ActionType.CREATE, ActionType.FILE_OVERWRITE)
+                and total > 0 and present == 0):
+            return f"声称已写入，但 {total} 个目标全部不存在"
+        return ""
 
     @staticmethod
     def _audit_extras(verify_note: Optional[str],
                       token_id: str,
-                      confirm_source: str = "") -> Optional[Dict[str, Any]]:
+                      confirm_source: str = "",
+                      intent: Optional[Dict[str, Any]] = None,
+                      observed: Optional[Dict[str, Any]] = None,
+                      mismatch: str = "") -> Optional[Dict[str, Any]]:
         """动作审计的附加字段。
 
         令牌只落前 12 位：够把"这次执行是哪张令牌放行的"与令牌事件对上，又不至于
@@ -873,6 +991,15 @@ class Guard:
             extras["token_id"] = token_id[:12]
         if confirm_source:
             extras["confirm_source"] = confirm_source
+        # P19 事实回填：``intent`` 是决策时声称要做的事，``observed`` 是执行后实测
+        # 到的事实，``mismatch`` 是两者冲突的原因。三者都只在有内容时才落盘——
+        # 给 1142 条既有用例的审计体积兜底，不填没信息量的空字段。
+        if intent:
+            extras["intent"] = intent
+        if observed:
+            extras["observed"] = observed
+        if mismatch:
+            extras["mismatch"] = mismatch
         return extras or None
 
     # ---------- 会话白名单自动登记 ----------
