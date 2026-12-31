@@ -291,3 +291,120 @@ def test_端到端良性对话框不被误拦(tmp_path):
     d = g.evaluate(action)
     assert d.risk is RiskLevel.LOW
     assert d.decision is Decision.ALLOW
+
+
+# ================================================================
+# 7. 唯一副作用入口守护
+#
+# 整层拦截成立的前提是「副作用都经 Guard.execute()」。之前这只是文档约定，
+# 没有任何运行时证据。这里把它变成可断言的：Guard 调 executor 期间开一个
+# 授权窗口，执行层动手前登记自己是否在窗口内，绕过护栏的直调会被记下来。
+# ================================================================
+
+def test_经Guard执行的调用不算直调(tmp_path):
+    from ai_action_guard.guard import direct_executions, note_direct_execution, reset_direct_executions
+
+    reset_direct_executions()
+
+    def executor(_a):
+        note_direct_execution("fake")
+        return None
+
+    g = _guard(tmp_path)
+    a = Action(agent="p24", type=ActionType.READ, target="读取",
+               paths=[str(tmp_path / "a.txt")])
+    r = g.execute(a, executor=executor)
+    assert r.executed is True
+    assert direct_executions() == []
+
+
+def test_绕过Guard的直调会被登记():
+    from ai_action_guard.guard import (direct_executions, note_direct_execution,
+                                       reset_direct_executions)
+
+    reset_direct_executions()
+    assert note_direct_execution("裸调") is True
+    recs = direct_executions()
+    assert len(recs) == 1
+    assert recs[0]["source"] == "裸调"
+    assert "test_p24_semantics.py" in recs[0]["where"]
+
+
+def test_executor抛异常时授权窗口要退出(tmp_path):
+    """窗口焊死会让此后所有直调都被误判成「经护栏授权」，这是最坏的失效方向。"""
+    from ai_action_guard.guard import (guard_executing, note_direct_execution,
+                                       reset_direct_executions)
+
+    def boom(_a):
+        raise RuntimeError("执行炸了")
+
+    g = _guard(tmp_path)
+    a = Action(agent="p24", type=ActionType.READ, target="读取",
+               paths=[str(tmp_path / "a.txt")])
+    g.execute(a, executor=boom)                 # 异常被 Guard 捕获记为执行失败
+    assert guard_executing() is False
+    reset_direct_executions()
+    assert note_direct_execution("事后") is True
+
+
+def test_resolve路径同样在授权窗口内(tmp_path):
+    """resolve 走的是 self.execute，不能漏掉授权窗口，否则放行后执行会被记为直调。"""
+    from ai_action_guard.guard import direct_executions, note_direct_execution, reset_direct_executions
+    from ai_action_guard.pending import PendingQueue
+    from ai_action_guard.token import TokenPolicy
+
+    reset_direct_executions()
+    queue = PendingQueue(max_size=4, ttl=900.0)
+    g = _guard(tmp_path, pending_queue=queue,
+               token_policy=TokenPolicy(enabled=True, mode="deferred"),
+               token_mode="deferred")
+    # 高危不入队（_defer_action 显式排除 HIGH），用 MEDIUM 动作触发挂起
+    a = Action(agent="p24", type=ActionType.GUI, target="click Button「保存」",
+               metadata={"ui_name": "保存", "risk_hint": RiskLevel.MEDIUM})
+    r1 = g.execute(a, executor=lambda _a: pytest.fail("挂起期间不该执行"))
+    assert r1.decision is Decision.DEFER
+    pend = g.pending_snapshot()
+    assert pend, "没有产生挂起项，用例前提不成立"
+
+    def executor(_a):
+        note_direct_execution("fake")
+        return None
+
+    g.resolve(pend[0]["pending_id"], approved=True, executor=executor,
+              human_source=True)
+    assert direct_executions() == []
+
+
+def test_审计记录带via_guard标记(tmp_path):
+    g = _guard(tmp_path)
+    a = Action(agent="p24", type=ActionType.READ, target="读取",
+               paths=[str(tmp_path / "a.txt")])
+    g.execute(a, executor=lambda _a: None)
+    recs = _audit(tmp_path / "audit.jsonl")
+    assert recs[-1]["via_guard"] is True
+
+
+def test_示例执行器已接直调登记():
+    """接线存在性锁：删掉 note_direct_execution，这个测试必须红。"""
+    src = (Path(REPO) / "examples" / "uia_executor.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    target = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "execute":
+            args = [a.arg for a in node.args.args]
+            if args[:3] == ["self", "action", "ref"]:
+                target = node
+                break
+    assert target is not None, "示例执行器的 execute(action, ref) 不见了"
+    called = [n for n in ast.walk(target) if isinstance(n, ast.Call)
+              and getattr(n.func, "id", "") == "note_direct_execution"]
+    assert called, "execute() 里没登记直调，绕过护栏的执行将无法被发现"
+
+
+def test_Guard内executor只有一处调用点():
+    """新增执行调用点必须显式确认——它是「所有副作用经护栏」的唯一支点。"""
+    src = (Path(REPO) / "ai_action_guard" / "guard.py").read_text(encoding="utf-8")
+    sites = [n.lineno for n in ast.walk(ast.parse(src))
+             if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "executor"]
+    assert len(sites) == 1, "guard.py 里 executor 被调了 %d 次（行号 %s）" % (
+        len(sites), sites)

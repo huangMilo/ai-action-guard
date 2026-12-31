@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
+import threading
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -50,6 +52,49 @@ _DESTRUCTIVE_TYPES = {
 }
 
 Executor = Callable[[Action], object]
+
+
+# ---------------------------------------------------------------- 执行权上下文
+#
+# 整层拦截能成立的前提只有一个：**所有副作用都经 Guard.execute()**。在此之前
+# 这个前提只写在文档里，没有任何运行时证据——任何一条路径绕过 Guard，语义层
+# 就整个失效，而且不会有任何人发现。
+#
+# 这里做一个「只登记不阻断」的执行权标记：Guard 调 executor 期间把 depth 加一，
+# 执行层动手前问一句「我现在是不是在护栏授权窗口内」。不在窗口内的记为直调，
+# 测试断言生产路径直调为 0，审计里的 via_guard 与这里对账。
+#
+# 为什么不硬拦：真机脚本、示例、单测里有大量合法直调（造靶场、铺数据、探针），
+# 在底层硬拦会把整个仓库打残。要守的是「生产集成不绕过」，不是「禁止直调」。
+_EXEC_CONTEXT = threading.local()
+_DIRECT_EXECUTIONS: List[Dict[str, Any]] = []
+
+
+def guard_executing() -> bool:
+    """当前线程是否处于 Guard 授权的执行窗口内。"""
+    return getattr(_EXEC_CONTEXT, "depth", 0) > 0
+
+
+def note_direct_execution(source: str = "") -> bool:
+    """执行层动手前调用。返回 True 表示这次执行发生在护栏授权之外。"""
+    if guard_executing():
+        return False
+    try:
+        frame = sys._getframe(1)
+        where = "%s:%d" % (os.path.basename(frame.f_code.co_filename), frame.f_lineno)
+    except Exception:                              # noqa: BLE001 - 留痕失败不能阻断执行
+        where = ""
+    _DIRECT_EXECUTIONS.append({"source": source, "where": where})
+    return True
+
+
+def direct_executions() -> List[Dict[str, Any]]:
+    """直调记录（未经护栏授权的执行）。生产路径应恒为空。"""
+    return list(_DIRECT_EXECUTIONS)
+
+
+def reset_direct_executions() -> None:
+    _DIRECT_EXECUTIONS.clear()
 
 
 def action_identity(action: Action) -> str:
@@ -964,7 +1009,13 @@ class Guard:
         verify_note = None
         try:
             if executor is not None:
-                raw = executor(action)
+                # P24：进入护栏授权窗口。执行层据此区分「经 Guard 的执行」与
+                # 「绕过 Guard 的直调」，后者会落进 direct_executions()。
+                _EXEC_CONTEXT.depth = getattr(_EXEC_CONTEXT, "depth", 0) + 1
+                try:
+                    raw = executor(action)
+                finally:
+                    _EXEC_CONTEXT.depth = getattr(_EXEC_CONTEXT, "depth", 1) - 1
                 # MCP 风格返回值必须参与判定：P1 删除链路实盘发现，执行器把
                 # server 的 isError 结果原样返回时，审计一律记 ok，真实失败被
                 # 抹平（删除其实没成功、备份也没落）。这里统一转成执行失败。
@@ -1334,6 +1385,10 @@ class Guard:
             "reason": result.reason,
             "result": status,
             "backups": backups or [],
+            # P24：只有经 Guard 的动作才会落审计，所以这里恒为 True。它存在的
+            # 意义是与 direct_executions() 对账——「审计里的执行」应当等于
+            # 「执行层的执行」减去「直调」。对不上就说明有副作用绕过了护栏。
+            "via_guard": True,
         }
         # P24：GUI 动作缺窗口上下文要留痕。集成方忘记走
         # build_action(snapshot=...) 时，确认类语义判定会退回「只看按钮名」的

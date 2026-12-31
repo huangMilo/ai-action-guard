@@ -26,6 +26,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import uiautomation as auto
 
 from ai_action_guard import Guard
+from ai_action_guard.guard import note_direct_execution
 from ai_action_guard.models import Action, Decision, GuardResult, RiskLevel
 from ai_action_guard.token import TokenPolicy
 from ai_action_guard.pending import PendingQueue
@@ -355,6 +356,10 @@ class UiaBridge:
 
     def execute(self, action: Action, ref: ElementRef) -> Dict:
         """真实执行一次结构化 UI 动作（纯执行，不判定；判定由 Guard 负责）。"""
+        # P24：本方法是示例链路里唯一的真实副作用入口，所有调用点都必须经
+        # Guard.execute(action, executor=...) 进来。这里登记「是不是在护栏授权
+        # 窗口之外动手」——只留痕不阻断，生产路径直调应恒为 0。
+        note_direct_execution("uia_executor.execute")
         self._win_uia_fallback = False
         before = set(self._windows())
         ctrl = self._locate(ref)
