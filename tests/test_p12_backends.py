@@ -312,6 +312,14 @@ def test_decider_action_type_is_gui():
 FAKE_SERVER = r'''
 import json, sys, time
 
+# MCP stdio 约定是 UTF-8。这里必须显式钉死 stdout 编码：子进程 stdout 接管道时用的是
+# 宿主 locale（中文 Windows 为 cp936），不钉的话中文消息会以 GBK 字节写出，
+# 客户端按 UTF-8 解码只能得到替换字符。该差异只在宿主未设 PYTHONIOENCODING 时暴露。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -449,6 +457,12 @@ def test_mcp_call_tool_requires_name(mcp_client):
 NOISY_SERVER = r'''
 import json, sys
 
+# 同 FAKE_SERVER：假件输出必须按 UTF-8，不能随宿主 locale 变成 GBK
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -526,3 +540,17 @@ def test_mcp_write_failure_when_stdin_closed():
             c._write({"jsonrpc": "2.0", "method": "x"})
     finally:
         c.close()
+
+
+def test_假server脚本必须钉住UTF8输出():
+    """回归锁：假件不能随宿主 locale 改变输出编码。
+
+    客户端按 MCP 规范固定 UTF-8 解码（``errors="replace"``），而 ``python -c`` 起的内联
+    server 在 stdout 接管道时用的是宿主 locale。中文 Windows 上宿主若未设
+    ``PYTHONIOENCODING``，子进程 stdout 就是 cp936，中文消息变成 GBK 字节，客户端只能
+    解出替换字符——断言中文消息的用例会在别人机器上莫名失败，而开发机（带
+    ``PYTHONIOENCODING=utf-8``）永远看不到。因此两个假件都必须显式 reconfigure。
+    """
+    for name, script in (("FAKE_SERVER", FAKE_SERVER), ("NOISY_SERVER", NOISY_SERVER)):
+        assert 'reconfigure(encoding="utf-8")' in script, f"{name} 未钉住 UTF-8 输出"
+        assert "ensure_ascii=False" in script, f"{name} 应直接输出中文以覆盖编码路径"
