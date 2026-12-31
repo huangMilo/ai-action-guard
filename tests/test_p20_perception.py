@@ -169,6 +169,21 @@ def test_encode_png_拒绝非法输入():
         encode_png(2, 2, b"\x00\x00\x00")                          # 像素长度不符
 
 
+def test_encode_png_压缩档位不改变像素():
+    """level 只影响压缩率：level 1 与 level 6 必须是同一张图（L3 提速前提）。"""
+    rgb = bytes((i * 7) % 256 for i in range(5 * 4 * 3))
+    fast = encode_png(5, 4, rgb, level=1)
+    slow = encode_png(5, 4, rgb, level=6)
+    assert png_size(fast) == png_size(slow) == (5, 4)
+    assert _decode_png(fast) == _decode_png(slow) == (5, 4, rgb)
+
+
+def test_encode_png_默认使用快档():
+    """默认 level=1：单帧预算里编码耗时为先；无损，不改变任何判据输入。"""
+    rgb = bytes((i * 11) % 256 for i in range(3 * 2 * 3))
+    assert encode_png(3, 2, rgb) == encode_png(3, 2, rgb, level=1)
+
+
 def test_png_size_拒绝非PNG():
     with pytest.raises(ValueError):
         png_size(b"not a png at all........")
