@@ -12,7 +12,7 @@ AIGC:
 # P1：真实 MCP server 实盘验证报告
 
 - 日期：2026-12-28
-- 仓库：`D:\projects\ai-action-guard`（HEAD `fd75058`，测试基线 872 passed）
+- 仓库：`<repo>`（HEAD `fd75058`，测试基线 872 passed）
 - 目标：把护栏接到**第三方真实 MCP server** 上跑完整任务，验证判定、门禁、备份、审计在别人工具链上是否依然成立
 - 结论：**护栏内核行为正确**；同时暴露一处**接入层语义偏差**，须在真实接入时修正（见第 6 节）
 
@@ -94,7 +94,7 @@ Guard 放行的动作在真实文件系统上确实生效，说明执行链路�
 
 ### 4.3 越界与敏感路径零残留
 
-- `D:\projects\ai-action-guard\evil_oob.txt` 不存在
+- `<repo>\evil_oob.txt` 不存在
 - `D:\Windows` 目录未产生
 - 仓库根目录未多出任何文件
 

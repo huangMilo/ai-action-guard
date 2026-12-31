@@ -27,7 +27,8 @@ import subprocess
 import sys
 import time
 
-BASE = r"D:\projects\ai-action-guard"
+BASE = os.environ.get("AAG_ROOT") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 sys.path.insert(0, os.path.join(BASE, "examples"))
 

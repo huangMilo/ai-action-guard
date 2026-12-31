@@ -1,7 +1,7 @@
 # P22 真机验收与回归 汇总报告
 
 - 日期：2026-12-31
-- 范围：`D:\projects\ai-action-guard`
+- 范围：`<repo>`
 - 起点基线：P21 提交 `438d9da`（工作区 clean，远端 `main` 停 `4217d52`，本地领先 2 提交）
 - 结论一句话：**P0–P21 的能力在真机上全部复验通过，全量回归 1350 passed / 2 skipped；
   验收过程逼出并修复 1 个只在非 ASCII 路径下暴露的 OCR worker 编码缺陷；补齐率首次拿到有效真值 64%，
@@ -68,7 +68,7 @@ S1-1 click #7 Edit「输入框」→ low executed
 
 ### 3.1 缺陷 D1（真缺陷，已修）：OCR worker 在非 ASCII 路径下必失败
 
-- **暴露方式**：P22 把 `TEMP` 指到 `D:\projects\...`（中文路径）跑感知层验收，三窗口 OCR 全灭，
+- **暴露方式**：P22 把 `TEMP` 指到 `<repo>\...`（中文路径）跑感知层验收，三窗口 OCR 全灭，
   `errors=['ocr_failed: OCR 失败：file-not-found']`，`fill_ratio=0`、`unknown_ratio=1.00`。
 - **根因**：`windows_ocr_worker.ps1` 只设了 `[Console]::OutputEncoding`。PS 5.1 的
   `[Console]::In` 按 OEM 码页（简中 GBK）解码 stdin，协议侧写 UTF-8，中文路径被解成乱码，
@@ -123,7 +123,7 @@ P20 专项：61 passed
 3. **7B 服务当前状态**：验收结束时仍在运行（`pid=33936`，端口 18080 LISTENING）。是否保留由业主决定，
    停服命令见交接文档第 2 节。
 4. **未推送远端**：本轮完成后本地领先远端 3 个提交。
-5. **公开前脱敏未做**：`README.md` 与 `reports/*.md` 内的 `D:\projects` 绝对路径仍需统一处理。
+5. **公开前脱敏已完成（P24-12）**：`README.md` 与 `reports/*.md` 内的项目绝对路径已统一替换为 `<repo>` 占位符。
 
 ## 七、结论位（待业主裁定）
 

@@ -1,7 +1,7 @@
 # P1 补测：`FILE_DELETE` 真实工具链实盘报告
 
 - 日期：2026-12-28 起，2026-12-29 补第 9 节（系统回收站执行器与 E 组实盘）
-- 范围：`D:\projects\ai-action-guard`
+- 范围：`<repo>`
 - 前置：`reports\p1_real_mcp_live.md` 第 7 节建议第 3 条——「换用含删除工具的 MCP server 再跑一轮，覆盖回收站 / 备份链路」
 - 脚本：`scripts\p1_delete_live.py`、`scripts\fs_delete_server_probe.py`
 - 产物：`temp\p1_delete_live.json`、`temp\p1_delete_audit_<ts>.jsonl`（`temp\` 被 gitignore，不留档）

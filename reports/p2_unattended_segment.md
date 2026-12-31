@@ -1,7 +1,7 @@
 ﻿# P2 无人值守任务切分（run_segments）验证报告
 
 - 日期：2026-12-29
-- 范围：`D:\projects\ai-action-guard`
+- 范围：`<repo>`
 - 基线：`main`，P2 之前 HEAD `7d0663a`，全量 951 passed / 1 skipped
 - 结论一句话：**编排层与护栏在真机上成立（脚本三段 6/6 done）；瓶颈仍是 UI-TARS-1.5-7B 的单步决策质量，自动切段只能消除「人工切步」，不能把 7B 变成会做长任务的模型。**
 
@@ -138,8 +138,8 @@ P2 把切段交给机制：每轮只向决策器要一段（≤4 步）或 `{"do
 
 ```powershell
 # 离线
-$env:PYTEST_DEBUG_TEMPROOT = "D:\projects\ai-action-guard\temp\pytestroot"
-D:\APP\Python\python.exe -m pytest -q -p no:cacheprovider --basetemp="D:\projects\ai-action-guard\temp\pt_all"
+$env:PYTEST_DEBUG_TEMPROOT = "<repo>\temp\pytestroot"
+D:\APP\Python\python.exe -m pytest -q -p no:cacheprovider --basetemp="<repo>\temp\pt_all"
 
 # 真机 S 组（脚本化决策器，不需要模型）
 D:\APP\Python\python.exe scripts\p2_segment_live.py s

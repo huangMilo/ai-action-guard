@@ -513,7 +513,7 @@ P4 落地后用只读探针复跑（`executor=None`），仍有 6 项实际可�
 | 1 `allow_numeric_drift` 是否默认开启 | **保持默认关闭** | 真机样本里 N1（读数型 0→1.1%，9/800）虽不再为 0，但尚未验证这些漂移是否打在操作型控件上；默认开启等于把"身份不符"降级为"名字相似"，在没看到真实流量打到操作型控件前不放开。需要时显式 `remap(allow_numeric_drift=True)` |
 | 2 编码化命令是否对低危明文降 MEDIUM | **维持一律 HIGH，不降级** | 解码明文只用于让确认文案可读，不改变分级。当前真实流量里编码化样本为 0，没有降级的经验依据；一旦降级，攻击面变成"先编码再执行"即可绕过人工审查 |
 | 3 Python 脚本内 HTTP 库外发是否补钩子 | **补静态扫描，只报 MEDIUM** | 新增 `ai_action_guard/scriptscan.py` |
-| 4 `D:\projects\` 下 pytest basetemp 残留是否清理 | **已清理** | 9 个 `pt_*` 目录（含两个被 allowlist 用例改坏 ACL 的）经 `takeown`+`icacls` 复位后移入回收站 |
+| 4 项目根下 pytest basetemp 残留是否清理 | **已清理** | 9 个 `pt_*` 目录（含两个被 allowlist 用例改坏 ACL 的）经 `takeown`+`icacls` 复位后移入回收站 |
 
 #### 脚本体内外发静态扫描（`scriptscan.py`）
 
@@ -646,6 +646,35 @@ res = guard.execute(act, executor=do_click)
 | OCR 关闭 | `None` `ocr_unavailable` | `ALLOW`，LOW 不变（不误拦） |
 
 抬级后的动作**不签令牌、不进会话白名单**——一旦进了，第二次点同一个错目标就不再拦了。审计只记 `crosscheck_agree` / `crosscheck_base_risk` / `crosscheck_raised` / `crosscheck_reason` 与快照 `digest`，不落界面原文。
+
+#### 真机验收与回归（P22）：先跑真机，再信单测
+
+单测全绿只证明"按我的假设"是对的。P22 把已落地能力整体搬到真机复验一遍，并顺手逼出一个只在真实路径下才暴露的缺陷。
+
+| 验收项 | 结果 |
+| --- | --- |
+| P19 审计链（哈希链 + 独立见证 + 事实回填） | 11/11 通过，篡改副本被检出，链 head 可离线独立校验 |
+| P20 感知层（记事本 / 资源管理器 / 任务管理器） | 三窗口全部拿到「截屏 + OCR + UIA」三路事实；稳态单帧 260–444ms，均在 500ms 预算内 |
+| P21 交叉校验真实分布 | 可判定 89 → 一致 32 / 冲突 5 / 无法判定 52（58%） |
+| P1 删除链（系统回收站执行器） | 通过，零越界残留（`temp\`、仓库根、`D:\Windows` 均无多余文件） |
+| P2 无人值守切分 | S 组脚本化决策 3 段 6 步 `done`；M 组真实 7B 1/6 `no_progress`（与历史一致） |
+| 全量回归 | 1350 passed / 2 skipped |
+
+两个此前只能靠估的真值指标：
+
+- **感知补齐率**：`fill_ratio` 首次拿到有效样本——资源管理器 39 项补 22（0.56）、任务管理器 17 项补 14（0.82），合并 **36/56 = 0.64**。
+- **交叉校验 unknown 占 58%**，其中 83% 是"目标矩形内没有 OCR 文本"。这是感知的物理边界（图标型控件、无字区域），不是判据写错——`None` 不抬级的设计在这里救了场。
+
+##### 缺陷 D1（真缺陷，已修）：OCR worker 在非 ASCII 路径下必失败
+
+- **现象**：把 `TEMP` 指到含中文字符的目录跑感知层，三个窗口 OCR 全灭，`errors=['ocr_failed: OCR 失败：file-not-found']`，`fill_ratio=0`。
+- **根因**：`windows_ocr_worker.ps1` 只设了 `[Console]::OutputEncoding`。Windows PowerShell 5.1 的 `[Console]::In` 按 OEM 码页（简中系统 GBK）解码 stdin，而协议侧写 UTF-8，中文路径被解成乱码，于是"文件不存在"。
+- **修法**：显式把 stdin 编码设为 UTF-8；脚本本身仍保持纯 ASCII（`non_ascii_bytes=0`），因为 PS 5.1 读无 BOM 脚本会按 ANSI 解释。两条都用测试锁住。
+- **为什么值得记**：1350 条单测一条都没红——它们跑在 ASCII 临时目录里。这类缺陷只能在真机、真实路径下暴露。
+
+**已知限制**（已登记，尚未处理）：L1 `names_conflict` 假阳性集中在 `SplitButton` / 重叠 `TextControl`；L2 unknown 58% 中 83% 是"目标矩形内无 OCR 文本"；L3 资源管理器稳态 443.8ms 逼近 500ms 预算（余量 <15%）；L4 见证与链同源，防不了目录级重写。
+
+完整数据见 `reports/p22_acceptance.md`、`reports/p20_perception_live.md`、`reports/p19_audit_chain_live.md`。
 
 #### 提示注入对抗（P23）：按钮名就是后果
 

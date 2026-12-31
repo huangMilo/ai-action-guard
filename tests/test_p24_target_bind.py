@@ -171,10 +171,10 @@ def test_中文泛称不被当成目标():
 def test_parser产物不误报():
     """真实解析路径：删除 / 通配 / 目录 / 移动 / Linux 五种写法都必须 bound。"""
     cases = [
-        r"删除 D:\projects\ai-action-guard\temp\old.log",
-        r"del /q D:\projects\ai-action-guard\temp\*.log",
-        r"rmdir /s /q D:\projects\ai-action-guard\temp\build",
-        r"Move-Item D:\projects\ai-action-guard\temp\a.log D:\projects\ai-action-guard\temp\b.log",
+        r"删除 D:\demo\aag\temp\old.log",
+        r"del /q D:\demo\aag\temp\*.log",
+        r"rmdir /s /q D:\demo\aag\temp\build",
+        r"Move-Item D:\demo\aag\temp\a.log D:\demo\aag\temp\b.log",
         r"rm -rf /home/u/build",
     ]
     for cmd in cases:

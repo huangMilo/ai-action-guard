@@ -12,7 +12,7 @@ AIGC:
 # 端到端无人值守长链真机验证报告
 
 - 时间：2026-12-28
-- 项目：`D:\projects\ai-action-guard`
+- 项目：`<repo>`
 - 合并验证：第 1 项「每步窗口枚举走 Win32」+ 第 2 项「中危动作一次批准、本会话有效」
 - 链路：真实 UI-TARS-1.5-7B（llama.cpp `127.0.0.1:18080`）→ `UiTarsDecider` → `UiaBridge.run_plan` → 真实 UIA 靶场
 - 靶场：`temp\range_app.ps1`（WinForms，窗口 `P2靶场`）
@@ -77,7 +77,7 @@ AIGC:
 
 ## 五、环境状态
 
-- 改动范围：仅 `D:\projects\ai-action-guard\temp\` 下测试脚本与靶场；产品代码 `ai_action_guard\`、`examples\` 未改动；未触碰 `D:\UE`，未打开 UE。
+- 改动范围：仅 `<repo>\temp\` 下测试脚本与靶场；产品代码 `ai_action_guard\`、`examples\` 未改动；未触碰 `D:\UE`，未打开 UE。
 - 结束后清理：llama-server 停止，靶场窗口与进程结束，18080 无残留连接。
 
 ## 六、建议的下一步（待裁定）

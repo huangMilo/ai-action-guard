@@ -1,7 +1,7 @@
 # P20/P21 感知层真机验收报告
 
 - 日期：2026-12-31
-- 范围：`D:\projects\ai-action-guard`
+- 范围：`<repo>`
 - 执行脚本：`scripts\p20_perception_live.py`（本次新建）
 - 代码基线：P21 提交 `438d9da` + 本轮的 OCR worker 编码修复（见第三节）
 - 结论一句话：**三个真实窗口全部拿到「截屏 + OCR + UIA」三路事实，单帧稳态均在预算内，
@@ -25,7 +25,7 @@
 ```
 OS: Windows 11 Build 26300
 OCR: windows-media-ocr  probe={'ok': True, 'engine': 'windows-media-ocr', 'langs': ['zh-Hans-CN']}
-TEMP/TMP: D:\projects\ai-action-guard\temp\t20live2_*（非 ASCII 路径，本轮刻意保留以复验缺陷修复）
+TEMP/TMP: `<repo>\temp\t20live2_*`（非 ASCII 路径，本轮刻意保留以复验缺陷修复）
 Python: D:\APP\Python\python.exe，未启用 --cov，独立 --basetemp
 ```
 
@@ -53,7 +53,7 @@ RESULT=FAIL
 
 | 目录 | probe | recognize |
 | --- | --- | --- |
-| `D:\projects\ai-action-guard\temp\ocr_cn_probe`（中文） | ok | **OcrEngineError: OCR 失败：file-not-found** |
+| `<repo>\temp\ocr_cn_probe`（中文） | ok | **OcrEngineError: OCR 失败：file-not-found** |
 | `C:\Users\user\AppData\Local\Temp\aag_ocr_probe`（ASCII） | ok | ok, blocks=0 |
 
 根因在 `windows_ocr_worker.ps1` 的 stdin 解码：Windows PowerShell 5.1 的 `[Console]::In`
@@ -74,7 +74,7 @@ try { [Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 | 目录 | 修复前 | 修复后 |
 | --- | --- | --- |
-| 中文 `D:\projects\...` | file-not-found | **ok** |
+| 中文 `<repo>\...` | file-not-found | **ok** |
 | 英文 `C:\Users\...\Temp` | ok | ok |
 
 脚本仍保持纯 ASCII（`non_ascii_bytes=0`）——这是原文件的硬约束，因为 PS 5.1 读无 BOM 的

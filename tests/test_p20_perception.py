@@ -688,7 +688,7 @@ def test_make_screenshot_provider_端到端接进decider():
 
 
 # ------------------------------------------- worker 脚本契约（P22 真机验收补）
-# 背景：P22 真机验收在 D:\projects\... 这种非 ASCII 临时目录下跑 OCR，稳定复现
+# 背景：P22 真机验收在中文路径（含非 ASCII 字符的临时目录）下跑 OCR，稳定复现
 # ``file-not-found``——Windows PowerShell 5.1 的 [Console]::In 按 OEM 码页
 # （简中系统 GBK）解码 stdin，与协议侧 UTF-8 写入不一致，中文路径被解成乱码。
 # 这两条测试锁住"脚本必须显式设 stdin 编码"和"脚本必须保持纯 ASCII"。
