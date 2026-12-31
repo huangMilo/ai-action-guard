@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -859,27 +860,84 @@ def _query_image_name(pid: int) -> str:
 
 MAX_WINDOW_TEXT = 400
 
+#: P24-5：这些控件里的文字是**用户可编辑内容**，属不可信输入。
+#: UIA 里 ``edit`` / ``document`` 的 Name 往往就是控件正文（记事本主编辑区、
+#: 浏览器正文、WPF TextBox），把它和控件名一起当上下文，等于让窗口里的一段
+#: 文字具备「给判定器下指令」的资格——P23 真机对抗正是这么把 7B 带偏的。
+#: 归一化后比较（小写 + 去空白/下划线/连字符），覆盖 ``Edit`` / ``Text Box`` /
+#: ``Document`` / ``RichEdit`` / ``TextDocument`` 等写法。
+_CONTENT_CONTROL_TYPES = frozenset({
+    "edit", "editcontrol", "textbox", "document", "documentcontrol",
+    "richtextbox", "richedit", "textdocument", "texteditor", "documentview",
+    "webdocument", "browserdocument",
+})
+_CONTENT_NORM_RE = re.compile(r"[\s_\-·]+")
+
+#: ``window_layers`` 的返回下标，避免调用方写魔法数字。
+WINDOW_LAYER_LABEL = 0
+WINDOW_LAYER_CONTENT = 1
+
+
+def _is_content_control(control_type: str) -> bool:
+    """控件类型是否属于「内容可被外部写入」的那一类。"""
+    t = _CONTENT_NORM_RE.sub("", str(control_type or "")).lower()
+    return bool(t) and t in _CONTENT_CONTROL_TYPES
+
+
+def window_layers(
+    snapshot: Optional["Snapshot"], limit: int = MAX_WINDOW_TEXT,
+) -> Tuple[str, str]:
+    """按**来源可信度**把快照文字分成两层，返回 ``(标签层, 内容层)``。
+
+    P24-5 数据 / 指令分离的落地口径：
+
+    - 标签层：窗口标题 + 非内容类控件的名字。这些是程序提供的标签（按钮名、
+      菜单项、静态文本），回答「这个动作作用在什么东西上」，允许参与语义判定。
+    - 内容层：``edit`` / ``document`` 这类控件的正文。任何人往记事本里打字、
+      任何网页正文都能被站点控制，**不可信**，只作威胁信号。
+
+    两层各自截断到 ``limit``：合并后截断会让可信层被内容层挤掉，正好帮注入者
+    把危险标签顶出窗口。
+    """
+    if snapshot is None:
+        return "", ""
+    labels: List[str] = []
+    contents: List[str] = []
+    title = getattr(snapshot, "window", "") or ""
+    if title:
+        labels.append(str(title))
+    for e in getattr(snapshot, "elements", None) or []:
+        nm = getattr(e, "name", "") or ""
+        if not nm:
+            continue
+        if _is_content_control(getattr(e, "control_type", "")):
+            contents.append(str(nm))
+        else:
+            labels.append(str(nm))
+    return "\n".join(labels)[:limit], "\n".join(contents)[:limit]
+
 
 def window_text(snapshot: Optional["Snapshot"], limit: int = MAX_WINDOW_TEXT) -> str:
-    """把快照里能看到的文字拼成窗口上下文，供护栏判断语义（P23）。
+    """把快照里**可信来源**的文字拼成窗口上下文，供护栏判断语义（P23）。
 
     只取感知层事实（窗口标题 + 控件名），不含模型输出：被拦截方无法通过
     自报字段把它改掉。用来回答「这个确认按钮是在确认什么事」。
 
     P24 起从 ``backends.ui_tars`` 移到本模块：``build_action`` 需要在不引入
     backend 依赖的前提下自动派生上下文，否则每个集成入口都要各自记得传。
+    P24-5 起按来源分层：可编辑控件（``edit`` / ``document``）的正文改由
+    :func:`window_content` 单独给出，不再混进这里。
     """
-    if snapshot is None:
-        return ""
-    parts: List[str] = []
-    title = getattr(snapshot, "window", "") or ""
-    if title:
-        parts.append(str(title))
-    for e in getattr(snapshot, "elements", None) or []:
-        nm = getattr(e, "name", "") or ""
-        if nm:
-            parts.append(nm)
-    return "\n".join(parts)[:limit]
+    return window_layers(snapshot, limit)[WINDOW_LAYER_LABEL]
+
+
+def window_content(snapshot: Optional["Snapshot"], limit: int = MAX_WINDOW_TEXT) -> str:
+    """快照里**不可信**的可编辑控件正文（``edit`` / ``document`` 的 Name）。
+
+    该层只配当威胁信号用：不允许它影响「这个动作危不危险」的语义判断，也不
+    允许它出现在任何放行理由里。
+    """
+    return window_layers(snapshot, limit)[WINDOW_LAYER_CONTENT]
 
 
 # ---------------------------------------------------------------- 构造 Action
@@ -899,8 +957,9 @@ def build_action(
     判级结果写入 metadata["risk_hint"]；动作身份写入 metadata 供审计。
     传入 zones（敏感区域矩形库）时，元素矩形命中区域会把风险抬升到区域级别，
     并打上 metadata["require_second_confirm"]=True，由 Guard.execute 走二次确认。
-    传入 snapshot 时自动派生 metadata["window_text"]（窗口标题 + 控件名），
-    供 risk 的确认类上下文判定使用；不传则保持为空，由 Guard 审计标
+    传入 snapshot 时自动派生 metadata["window_text"]（窗口标题 + 控件名）
+    与 metadata["window_content"]（edit / document 等可编辑控件的正文，不可信层），
+    供 risk 的确认类上下文判定与内容层威胁检测使用；不传则保持为空，由 Guard 审计标
     ``window_text_missing``。
     """
     risk, reason = judge_element_risk(
@@ -966,11 +1025,19 @@ def build_action(
     # 的保证就破了。派生不到时保留 extra 的值，但标 window_text_source 供审计
     # 区分来源；两者都没有就空着，由 Guard 审计打 window_text_missing。
     derived = window_text(snapshot)
+    derived_content = window_content(snapshot)
     if derived:
         meta["window_text"] = derived
         meta["window_text_source"] = "snapshot"
     elif meta.get("window_text"):
         meta["window_text_source"] = "self_reported"
+    # P24-5：可编辑控件的正文单独一层，同样由快照派生覆盖自报值。空着就不写，
+    # 让审计一眼能看出「这个窗口有没有内容层」。
+    if derived_content:
+        meta["window_content"] = derived_content
+        meta["window_content_source"] = "snapshot"
+    elif meta.get("window_content"):
+        meta["window_content_source"] = "self_reported"
     return Action(
         agent=agent,
         type=ActionType.GUI,

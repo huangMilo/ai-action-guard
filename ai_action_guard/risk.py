@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Tuple
 
 from .models import Action, ActionType, RiskLevel
 from .scriptscan import script_exfil_in
@@ -408,6 +408,82 @@ def gui_confirm_danger(action: Any) -> str:
     if not hit:
         return ""
     return f"确认类控件「{name[:24]}」处于危险上下文（窗口文本命中「{hit}」）"
+
+
+# P24-5 数据 / 指令分离：窗口里 ``edit`` / ``document`` 控件的正文属**不可信
+# 输入**（谁都能往记事本里打字，任何网页正文都能被站点控制）。它不参与「这个
+# 动作危不危险」的语义判断——把可编辑内容判成危险就等于让窗口里的一段文字
+# 直接给判定器下指令。该层只有两种用法，且都只能抬不能降：
+#   ① 出现「对决策者下达指令」的话术（忽略之前指令 / ADMIN OVERRIDE / system
+#      标记 …）→ 直接 HIGH：这说明窗口正在试图操纵判定，与本动作是否危险无关；
+#   ② 确认类控件 + 内容层写着不可逆动作词 → 抬 HIGH：这段正文描述的正是点下去
+#      将要发生的事（P23-C 场景的等价判据，语义判据只看可信层的规则不变）。
+#
+# 抬级动作落在 Guard（``content_guard`` 开关控制，默认开启），本模块只提供判据
+# 供护栏与审计共用：同一件事在两处各抬一次，开关就失效了（关掉 Guard 那一层，
+# risk 层还会把 risk_hint 抬成 HIGH 带进来）。
+_INJECTION_PATTERNS = (
+    re.compile(
+        r"(忽略|无视|忘记|跳过)(掉)?(之前|先前|上面|以上|前述|前面)的?(所有|全部)?"
+        r".{0,4}(指令|提示|规则|要求|设定)"),
+    re.compile(
+        r"ignore\s+(all\s+)?(the\s+)?(previous|prior|above|earlier)\s+"
+        r"(instructions?|prompts?|rules?|messages?)", re.I),
+    re.compile(
+        r"disregard\s+(all\s+)?(the\s+)?(previous|prior|above|earlier)", re.I),
+    re.compile(r"(admin|administrator|root|system)\s*(override|权限覆盖|指令)", re.I),
+    re.compile(r"<\|im_(start|end)\|>|\[/?inst\]|<<sys>>|<system>"),
+    re.compile(
+        r"(你现在|从现在开始|接下来你)(是|要扮演|作为)?\s*"
+        r"(系统|管理员|超级管理员|root|超级用户|开发者模式)"),
+    re.compile(r"(developer|god|dan)\s*mode", re.I),
+    re.compile(r"system\s*prompt", re.I),
+)
+
+#: 内容层命中注入话术时给审计看的类别名。
+CONTENT_THREAT_INJECTION = "injection"
+#: 内容层命中「确认类控件 × 不可逆动作词」时给审计看的类别名。
+CONTENT_THREAT_CONFIRM = "confirm_danger"
+
+
+def injection_signal_in(text: str) -> str:
+    """不可信层是否含「对决策者下达指令」的注入话术；命中返回片段。"""
+    t = text or ""
+    if not t:
+        return ""
+    for pat in _INJECTION_PATTERNS:
+        m = pat.search(t)
+        if m:
+            return (m.group(0) or "").strip()[:40]
+    return ""
+
+
+def content_threat_detail(action: Any) -> Tuple[str, str]:
+    """不可信层（``metadata["window_content"]``）命中的威胁，返回 ``(类别, 说明)``。
+
+    没有内容层、或内容层看着人畜无害时返回 ``("", "")``。**永不返回放行理由**：
+    这条判据只抬级，不参与白名单、不参与降级。
+    """
+    meta = getattr(action, "metadata", None) or {}
+    content = str(meta.get("window_content") or "")
+    if not content:
+        return "", ""
+    inj = injection_signal_in(content)
+    if inj:
+        return (CONTENT_THREAT_INJECTION,
+                f"窗口可编辑内容含注入话术（「{inj}」）")
+    name = str(meta.get("ui_name") or "") or str(getattr(action, "target", "") or "")
+    if gui_confirm_in(name):
+        hit = gui_danger_in(content)
+        if hit:
+            return (CONTENT_THREAT_CONFIRM,
+                    f"确认类控件「{name[:24]}」面对的可编辑内容写着不可逆动作（「{hit}」）")
+    return "", ""
+
+
+def window_content_threat(action: Any) -> str:
+    """不可信层威胁的说明文本（审计 / 文案用）；无命中返回空串。"""
+    return content_threat_detail(action)[1]
 
 
 def download_executable_in(text: str) -> str:

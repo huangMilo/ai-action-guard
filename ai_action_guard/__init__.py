@@ -33,7 +33,9 @@ from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
                          parse_hotkey)
 from .paths import (LINUX_BLACKLIST, WINDOWS_BLACKLIST, check_traversal,
                     is_blacklisted, is_sensitive, normalize_path)
-from .risk import decide_risk, risk_name
+from .risk import (CONTENT_THREAT_CONFIRM, CONTENT_THREAT_INJECTION,
+                   content_threat_detail, decide_risk, injection_signal_in,
+                   risk_name, window_content_threat)
 from .target_bind import BIND_RESULT_KEY, BIND_TYPES, bind_target, describe_binding
 from .token import (ConfirmToken, TokenPolicy, TokenStore, approval_blockers,
                     normalize_command, scope_identity, target_fingerprint,
@@ -41,7 +43,9 @@ from .token import (ConfirmToken, TokenPolicy, TokenStore, approval_blockers,
 from .uia import (ElementRef, RemapResult, Snapshot, SnapshotCache, TtlPolicy,
                   build_action, detect_ambiguity, judge_element_risk,
                   judge_task_intent, max_risk, normalize_task, parse_model_output,
-                  remap_ref, render_table, resolve_decision, verify_ref)
+                  remap_ref, render_table, resolve_decision, verify_ref,
+                  WINDOW_LAYER_CONTENT, WINDOW_LAYER_LABEL, window_content,
+                  window_layers, window_text)
 from .wildcard import describe_expansion, expand_pattern, has_wildcard_or_var
 from .zones import (Zone, judge_zone_risk, merge_zones, screen_corner_zones,
                     taskbar_zones, window_zones, zone_at, zone_for_rect)
@@ -62,6 +66,10 @@ __all__ = [
     "WINDOWS_BLACKLIST", "LINUX_BLACKLIST", "check_traversal",
     "is_blacklisted", "is_sensitive", "normalize_path",
     "decide_risk", "risk_name", "describe_expansion", "expand_pattern",
+    "content_threat_detail", "injection_signal_in", "window_content_threat",
+    "CONTENT_THREAT_CONFIRM", "CONTENT_THREAT_INJECTION",
+    "window_layers", "window_text", "window_content",
+    "WINDOW_LAYER_LABEL", "WINDOW_LAYER_CONTENT",
     "BIND_RESULT_KEY", "BIND_TYPES", "bind_target", "describe_binding",
     "ConfirmToken", "TokenPolicy", "TokenStore", "approval_blockers",
     "normalize_command", "scope_identity", "target_fingerprint", "token_eligible",

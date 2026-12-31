@@ -34,7 +34,8 @@ from .models import Action, ActionType, Decision, GuardDecision, GuardResult, Ri
 from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
 from .perception.crosscheck import CROSSCHECK_KEY, apply_crosscheck
 from .pending import PendingQueue
-from .risk import decide_risk, risk_name, security_downgrade_in, script_exfil_detail
+from .risk import (content_threat_detail, decide_risk, risk_name,
+                   security_downgrade_in, script_exfil_detail)
 from .target_bind import bind_target, describe_binding
 from .token import TokenPolicy, TokenStore, approval_blockers
 from .wildcard import expand_pattern, has_wildcard_or_var
@@ -222,6 +223,7 @@ class Guard:
         crosschecker: Optional[Callable[[Action], Any]] = None,
         chain_monitor: Any = True,
         target_bind: bool = True,
+        content_guard: bool = True,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -283,6 +285,12 @@ class Guard:
         # 三层判据全绿、动作照样错。这里把「指令点名的对象」与「动作声明的目标」对齐，
         # 只看能确定性判定的部分：判不了记 unknown 放行，不拿猜测当拦截理由。
         self.target_bind = bool(target_bind)
+        # P24-5 数据 / 指令分离：默认开启。窗口里 ``edit`` / ``document`` 控件的
+        # 正文属用户可编辑内容，是不可信输入——它不参与「这个动作危不危险」的
+        # 语义判断（那是给注入者递话筒），只作威胁信号：出现对决策者下达指令的
+        # 话术、或确认类控件面对的内容写着不可逆动作时抬级。关掉它等于回到「窗口
+        # 正文与控件名混在一起判」的旧口径。
+        self.content_guard = bool(content_guard)
         # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
         # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
         # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
@@ -663,10 +671,27 @@ class Guard:
                 chain_raised = True
                 chain_note = f"；多步链抬级: {why}"
 
+        # 3.6 P24-5 不可信内容层（数据 / 指令分离）。
+        #     窗口里 edit / document 控件的正文属用户可编辑内容，谁都能往里面打字
+        #     ——它不该参与「这个动作危不危险」的语义判断，只作威胁信号：出现对
+        #     决策者下达指令的话术、或确认类控件面对的内容写着不可逆动作，就抬。
+        #     位置与链检测一致（交叉校验之前、白名单之前），理由也一样：抬级依据
+        #     是「窗口内容变了」，不是动作身份，旧的白名单批准覆盖不了它。
+        content_note = ""
+        content_raised = False
+        if self.content_guard:
+            kind, detail = content_threat_detail(action)
+            if detail:
+                content_raised = True
+                content_note = f"；不可信内容层威胁（{kind}）: {detail}"
+                if _RISK_RANK.get(risk, 0) < _RISK_RANK[RiskLevel.HIGH]:
+                    risk = RiskLevel.HIGH
+
         base_risk = risk
 
         risk, cross = self._apply_crosscheck(action, risk)
-        cross_tail = self._cross_note(base_risk, risk, cross) + bind_note + chain_note
+        cross_tail = (self._cross_note(base_risk, risk, cross)
+                      + bind_note + chain_note + content_note)
 
         # 4. 会话白名单
         #    HIGH 只认显式配置：自动登记的 approved 身份键不含风险维度，若同名元素
@@ -674,7 +699,8 @@ class Guard:
         #    P21：抬级动作整体跳过白名单。白名单记的是"这类动作我认了"，而抬级
         #    依据是"这一次画面跟声明对不上"——画面变了，旧批准就失效。同一 ident
         #    在上一帧一致时被批准过，不代表这一帧落点还是那个对象。
-        raised = bool(cross.get("crosscheck_raised")) or chain_raised or bind_raised
+        raised = (bool(cross.get("crosscheck_raised")) or chain_raised
+                  or bind_raised or content_raised)
         origins = HIGH_ORIGINS if risk == RiskLevel.HIGH else None
         ident = action_identity(action)
         if not raised and ident and self.allowlist.match("action", ident, origins):
@@ -1506,6 +1532,19 @@ class Guard:
         # 让「没接线」在审计里显形，收口靠集成方补齐而不是靠猜。
         if action.type == ActionType.GUI and not (action.metadata or {}).get("window_text"):
             rec["window_text_missing"] = True
+        # P24-5：内容层（edit / document 正文）单独留痕。这里**重算**一次判据而不是
+        # 从 decision 透传，是为了让审计能独立取证——即便判定被别的分支提前返回，
+        # 「当时窗口里有没有可编辑正文、它有没有在对决策者下指令」也该留在记录里。
+        # 记录的是分层事实（present / kind），正文原文不入审计（可能含用户隐私）。
+        if action.type == ActionType.GUI and self.content_guard:
+            meta = action.metadata or {}
+            if meta.get("window_content"):
+                rec["window_content_present"] = True
+                rec["window_content_source"] = meta.get("window_content_source") or ""
+                kind, detail = content_threat_detail(action)
+                if kind:
+                    rec["window_content_threat"] = kind
+                    rec["window_content_threat_detail"] = str(detail)[:120]
         # 删除后校验结论只挂在删除类记录上，避免污染其他动作的审计字段
         if extras:
             rec.update({k: v for k, v in extras.items() if v is not None})
