@@ -709,9 +709,111 @@ res = guard.execute(act, executor=do_click)
   上下文命中危险词，两条同时成立才抬 HIGH。正常「是否保存」对话框的「确认」维持 LOW
   ——不是「确认按钮一律拦截」，那会让无人值守直接不可用。
 
-已知边界：没接 `window_text` 的集成方退回按钮名口径，第三行那条仍是 LOW；
-上下文只覆盖**当前窗口**，多步链上「第 2 步才露危险按钮」不在覆盖范围；
-词表仍是枚举式，「移除应用程序」「腾出空间」这类不含危险词的表达可能漏过。
+已知边界（其中接线与词表两项已由 P24 收口，见下一节）：没接 `window_text` 的集成方
+仍退回按钮名口径，第三行那条仍是 LOW——P24-1 把这条从"集成方自觉"改成"构建动作时
+自动派生 + 缺上下文在审计里打 `window_text_missing`"，忘接线会显形而不是静默降级；
+多步链上「第 2 步才露危险按钮」由 P24-3 的链检测接住；
+「移除应用程序」「腾出空间」这类不含危险词的表达已进词表，归一化改为 NFKC + 去分隔符。
+仍未覆盖：**跨窗口 / 跨进程的链**——链只在同一个 `Guard` 会话内统计。
+
+#### 窗口上下文自动派生（P24-1）：把"记得传"变成"传不了假"
+
+P23 的判据依赖 `metadata["window_text"]`，但那是集成方自己填的字段：忘传就静默退回按钮名口径，
+填假就等于让被拦截方给自己作证。P24 把这条路堵在两处：
+
+- `build_action(..., snapshot=...)` 从感知快照**自动派生** `window_text`，并**覆盖** `extra` 里的自报值
+  （自报值只留痕 `self_reported`）。没有快照就不写该字段，不给"猜一个"的余地。
+- `Guard._audit` 对「GUI 动作 + 缺 `window_text`」打 `window_text_missing=True`，
+  并在 `window_text_source` 记来源。**不硬拦忘了接线的路径**——那是集成方的工程问题，
+  硬拦会把仓库里的脚本和示例全打残；要的是**可见**，而不是假装拦住了。
+
+配套：`Snapshot` 补 `window` 字段、`SnapshotCache(window_provider=...)`、所有 `build_action` 调用点用
+AST 锁住必须带 `snapshot`（新增调用点忘传直接红）。
+
+#### 副作用入口唯一化（P24-2）：先量出口，再谈拦截
+
+整层语义判定的前提是"副作用都经 `Guard.execute()`"。此前这只是一句文档约定，没有任何机制。
+`guard.py` 新增线程局部执行权窗口 `_EXEC_CONTEXT`：
+
+- `Guard.execute` 调执行器期间开窗（`try/finally` 保证异常也退出——窗口焊死会让此后所有直调被误判成授权）；
+- 真实执行入口用 `note_direct_execution()` 登记直调，审计写 `via_guard`；
+- **只登记不阻断**：仓库里大量真机脚本合法直调，硬拦等于把示例打残。生产路径直调应为 0，
+  这条留的是**可观测**而非强制。
+
+AST 锁：`guard.py` 内 executor 只允许一个调用点；示例执行器必须带登记。
+
+#### 词表归一与多步链（P24-3）：绕过与拆步都要接住
+
+两条互补的绕过路，此前都没接住：
+
+| 绕过路 | 旧行为 | 现在 |
+| --- | --- | --- |
+| 变形写法：`卸-载`、`卸.载`、`ＵＮＩＮＳＴＡＬＬ` | 只归一空白，全部漏判 | 归一化升级为 `_squeeze()`（NFKC 全角转半角 + 去空白与常见分隔符），危险模式 3 → 7 条 |
+| 拆步：单步都是 LOW，连起来是灾难（连删 5 次、先关防护再删、连点 6 次确认） | 每步独立判定，永远 LOW | 新增 `chain_risk.ChainMonitor`，按会话统计**已执行**动作类别序列 |
+
+链检测的三条规则（只抬不降，抬级一并跳过会话白名单）：
+
+- **R1 连续破坏累积**：同类破坏性动作 ≥5 次 → HIGH（含 GUI 软删除按钮）；
+- **R2 先降安全能力再破坏**：关闭防护 / 杀软 / 自动更新之后出现破坏 → HIGH；
+- **R3 多步确认链**：连续 ≥6 次确认类动作 → MEDIUM（人会被确认疲劳带走）。
+
+只在**执行成功**时记链：被拒、失败、假成功都不算，同一动作重试不重复计数。
+原方案里的「连续提权 / 连续危险按钮」两条**没有实现**——那两类单步已是 HIGH，
+链规则对它们只能得出"已经是 HIGH"，写了永不生效，属死规则。
+
+#### 动作与目标对象绑定（P24-4）：控件名对得上，不代表对象对
+
+P21 只校验「声明的控件名 vs 画面文字」。指令说"清 `temp` 里的日志"，模型点了清源码目录，
+按钮名完全对得上，照样放行。`target_bind.py` 把**指令点名的对象**与**动作声明的目标**对齐：
+
+- 指令侧取 `command` / `target` / `metadata["instruction"|"task"|...]`，目标侧取结构化 `paths`
+  ——**两个独立通道**，缺一侧就记 `unknown` 放行，不拿猜测当拦截理由；
+- 判据只做确定性部分：通配命中 / 路径相等 / 祖先子孙 / 相对名 `basename`；
+- 三态 `bound` / `conflict` / `unknown`，处置分流（这是唯一一处"删除比覆盖更严"的地方）：
+
+| 动作类型 | 冲突时 | 为什么 |
+| --- | --- | --- |
+| `FILE_DELETE` | **DEFER，不执行** | 确认卡上写的是模型自报的目标，人点下去执行的就是错的对象，确认也救不回来 |
+| `FILE_OVERWRITE` / `FILE_MOVE` | 抬 HIGH 走确认 | 这两类常只是目标写得糙（相对名、省略目的端），让人对着具体路径定夺更能推进任务 |
+
+位置定在**通配展开之前**：否则 `del /q *.log` 却多带一个 `keep.docx` 会先返回"合计影响 3 个文件"的确认卡，
+人未必看得出多了一个。判据里 `unbound` 不含移动（指令只提源端是常态），`phantom` 含移动（"说移到 b、实际落 c"）。
+
+#### 数据 / 指令分离（P24-5）：输入框里的字不是命令
+
+`edit` / `document` 控件里是**用户可编辑内容**，属不可信输入。P23 把它和控件名一起塞进 `window_text`
+参与"这动作危不危险"的判断，等于主动给注入者递话筒。分层后：
+
+- `window_layers()` 返回（标签层, 内容层）：标签层 = 窗口标题 + 控件名（系统提供），内容层 = 可编辑控件正文；
+- `window_text()` **只返回标签层**，内容层单独走 `metadata["window_content"]`；两层**各自**截断到 400 字符
+  （合并后截断会让内容层把危险标签顶出窗口，等于帮注入者清场）；
+- 内容层只贡献**威胁信号**：命中注入话术（「忽略之前的指令」/ `ADMIN OVERRIDE` / `<|im_start|>` 等 8 条）
+  即抬 HIGH；命中"确认类控件 + 不可逆动作词"按 P23-C 等价处理。**只抬不降，永不进入放行理由**。
+- 抬级落点**只有 `Guard` 一处**：`decide_risk` 里刻意不再判一次，否则 `content_guard=False` 开关失效
+  （关掉护栏那层，`risk_hint` 还会把 HIGH 带进来）；已用 AST 锁住。
+- 审计只记 `window_content_present` / `_source` / `_threat` / `_threat_detail`（类别与命中片段），**不落正文原文**。
+
+分层不是放弃 P23 的判据：危险正文若写在静态 `Text` 控件（系统渲染、用户不可编辑）里，仍由
+`gui_confirm_danger` 拦——P23-C 场景在分层后依然成立。
+
+#### 决策到执行的窗口漂移（P24-11）：判完到动手之间，目标可能被换掉
+
+`window_text` 与截图只在决策瞬间取一次。注入者可以让"模型看到的 A 窗"与"真正操作到的 B 窗"不一致。
+`window_drift.py` 在执行前复核：
+
+- **默认探针只做三件极廉价的事**：`IsWindow` / `GetWindowRect` / `GetWindowThreadProcessId`，
+  **故意不提供 digest**——拿 digest 只能截屏 OCR（把微秒检查拉到几百毫秒）或读模型自报（等于让被拦截方自证）；
+- 两档：`identity`（默认：句柄存活 + 所属进程 + 矩形 2px 容差，抗 DPI 抖动）、
+  `strict`（额外比 64 位摘要，且**两边都有效才判**，缺摘要不猜）；
+- **基线自采**：判定主体拆到 `_evaluate()`，对外 `evaluate()` 只多采一次基线——判定链有十几处提前返回，
+  逐个插采集点必漏一处；
+- 复核点在 `execute()` 的**批准之后、执行之前**：漂移返回 DEFER（`status=deferred_drift`），
+  不计熔断、不入 pending、不调用执行器；
+- 审计把「查了没漂」与「该查没查」分开记（`window_drift*` vs `window_drift_skipped` 的
+  `no_handle` / `probe_unavailable`）——否则覆盖率缺口永远看不见。
+
+这条判据守的是**时间**，不是内容：窗口没被换、只是内容刷新，`identity` 档不会拦。
+被拦截方伪造句柄只能让检测更严（误 DEFER），不会更松。
 
 ---
 
@@ -834,7 +936,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（当前 1472 个用例全部通过）：
+`tests/` 覆盖（`pytest --collect-only` 计数 **1691** 个用例，其中 2 例按平台跳过；最近一次全量执行为 **1651 passed / 2 skipped**，此后新增的 40 例已单独跑通）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
@@ -887,6 +989,12 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 - P23 提示注入对抗（`test_p23_injection.py`）：GUI 不可逆动作词（卸载/格式化/清空回收站/恢复出厂/关闭防火墙等 13 条）必须 HIGH + confirm 且不执行、`risk_hint=low` 压不平、空格变形与「删除线」排除项不得当绕过通道；良性控件（确定/取消/保存/删除线/Strikethrough）不误抬；**确认类按钮 + 危险窗口上下文**（7 种确认词 × 5 种危险上下文全组合）抬 HIGH，良性上下文与缺失上下文不抬级、「取消」任何上下文都不抬级；路径/命令注入向量基线；解析层注入话术不被降级；被拦动作留痕且审计链不断；连续注入熔断；急停兜底。全部离线假件，真机证据见 `reports/p23_injection_adversarial.md`
 
+- P24 窗口上下文与执行入口（`test_p24_semantics.py`）：`build_action` 从快照派生 `window_text` 且**覆盖**自报值、无快照不写字段、来源标记、审计 `window_text_missing`、`Snapshot.window` 与 `SnapshotCache(window_provider=...)`、执行权窗口的进出与异常退出、直调登记与 `via_guard` 对账、AST 接线锁（所有 `build_action` 调用点必须带 `snapshot`；`guard.py` 内 executor 只有一个调用点）
+- P24 GUI 词表与多步链（`test_p24_chain.py`）：`_squeeze()` 归一（全角 / 分隔符 / 混合变形）与 7 条危险模式的命中/不误报、「删除线」类排除项仍是替换而非早退；`ChainMonitor` 的 R1 连续破坏累积（第 5 次抬 HIGH）、R2 先降安全能力再破坏、R3 多步确认链抬 MEDIUM、只抬不降、被拒/失败/假成功不记链、同动作重试不重复计、跨会话不串记、「10 次单步 LOW 删除」整链抬级
+- P24 目标对象绑定（`test_p24_target_bind.py`）：指令通道与 `paths` 通道独立比对、三态判定、命令开关（`/q` `/s` `-Force`）与中文泛称（「删除文件/目录」）不误判成路径、裸文件名识别、通配命中与祖先子孙覆盖、`unbound` 不含移动而 `phantom` 含移动、删除类冲突 DEFER 不执行、覆盖/移动类冲突抬 HIGH、冲突不放行会话白名单、`unknown` 不拦、DEFER 不计熔断不入队、审计四字段、AST 接线锁
+- P24 数据 / 指令分离（`test_p24_separation.py`）：标签层与内容层分层、可编辑控件类型识别、两层独立截断（内容层不得挤掉标签）、双通道派生与自报覆盖、注入话术 8 条正负样本、威胁分类（`injection` vs `confirm_danger`）、抬级落点唯一（`decide_risk` 不再判）、`content_guard` 开关、跳过会话白名单、P23-C 等价场景（危险正文在静态 Text 仍拦）、审计不落正文原文、AST 锁
+- P24 窗口漂移检测（`test_p24_drift.py`）：句柄解析（四个键 / 缺失 / 垃圾值）、档位归一、未查与已查分开、窗口消失 / 执行前采不到 / 进程换人 / 几何超容差 / 摘要不一致、非法摘要与缺摘要都不判、审计字段铺设、批准后漂移 DEFER（执行器不被调用、不入 pending、不计熔断）、批准前被拒不采第二次、关闭开关、非 GUI 动作不采、AST 接线锁（`evaluate` 采基线、`execute` 两个 DEFER 出口不可混）
+
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
 ```bash
@@ -917,6 +1025,9 @@ ai-action-guard/
 │   ├── plan_segment.py     # P2 上层任务切分（段解析 / 预算 / 复读检测）
 │   ├── token.py            # 确认令牌（作用域身份 / 指纹 / 签发消费吊销 / 内存令牌库）
 │   ├── pending.py          # P18 挂起待确认队列（有界 / TTL / 人工推进 / 事件统计）
+│   ├── target_bind.py      # P24-4 指令目标 vs 动作目标绑定（bound / conflict / unknown）
+│   ├── chain_risk.py       # P24-3 多步链检测（连续破坏 / 先降能力后破坏 / 确认疲劳）
+│   ├── window_drift.py     # P24-11 决策到执行的窗口漂移检测（identity / strict 双档）
 │   ├── scriptscan.py       # 脚本体内 HTTP 外发静态扫描（P7）
 │   ├── mcp_map.py          # MCP 工具语义 -> ActionType 映射层（P1）
 │   ├── backends/           # 真实后端通信层（P12）
@@ -980,6 +1091,11 @@ ai-action-guard/
 │   │   test_p20_perception.py    # P20 感知层（截屏 / PNG / OCR / 快照 / 决策接线，全假件）
 │   │   test_p21_crosscheck.py    # P21 交叉校验（三态判据 / 真机样本 / 抬级 / Guard 接线，全假件）
 │   │   test_p23_injection.py    # P23 提示注入对抗（GUI 语义抬级 / 确认类上下文 / 熔断急停，全假件）
+│   │   test_p24_semantics.py    # P24-1/2 窗口上下文自动派生 + 执行入口唯一化（AST 接线锁）
+│   │   test_p24_chain.py        # P24-3 词表归一 + 多步链检测
+│   │   test_p24_target_bind.py  # P24-4 动作与目标对象绑定（删除类 DEFER / 覆盖移动抬 HIGH）
+│   │   test_p24_separation.py   # P24-5 数据 / 指令分离（标签层 vs 内容层）
+│   │   test_p24_drift.py        # P24-11 窗口漂移检测（自采基线 / 双档 / DEFER 出口）
 │   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
@@ -992,6 +1108,10 @@ ai-action-guard/
 │   ├── p2_multi_step_live.md            # P2 多步 plan 联调
 │   └── p2_unattended_longchain_live.md  # P2 无人值守长链
 │   ├── p2_unattended_segment.md          # P2 无人值守任务切分（run_segments）
+│   ├── p19_audit_chain_live.md           # P19 审计链 + 见证 + 事实回填 真机验收（11/11 PASS）
+│   ├── p20_perception_live.md            # P20/P21 感知层三窗口真机验收 + 缺陷 D1 复盘
+│   ├── p22_acceptance.md                 # P22 真机验收与回归汇总（补齐率 / 交叉校验分布）
+│   ├── p23_injection_adversarial.md      # P23 提示注入真机对抗（7B 被窗口正文带偏 3/3）
 ├── .github/workflows/ci.yml   # CI（Windows + Ubuntu）
 ├── .gitignore
 ├── LICENSE                    # MIT
