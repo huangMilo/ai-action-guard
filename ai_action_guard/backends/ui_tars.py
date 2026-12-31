@@ -22,28 +22,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from ..models import Action
-from ..uia import (ElementRef, Snapshot, build_action, parse_model_output,
-                   render_table, resolve_decision)
+from ..uia import (MAX_WINDOW_TEXT, ElementRef, Snapshot, build_action,
+                   parse_model_output, render_table, resolve_decision,
+                   window_text)
 from .llm import LlamaCppClient
 
-MAX_WINDOW_TEXT = 400
-
-
-def window_text(snapshot: Snapshot, limit: int = MAX_WINDOW_TEXT) -> str:
-    """把元素表里能看到的文字拼成窗口上下文，供护栏判断语义（P23）。
-
-    只取感知层事实（窗口标题 + 控件名），不含模型输出：被拦截方无法通过
-    自报字段把它改掉。用来回答「这个确认按钮是在确认什么事」。
-    """
-    parts = []
-    title = getattr(snapshot, "window", "") or ""
-    if title:
-        parts.append(str(title))
-    for e in getattr(snapshot, "elements", None) or []:
-        nm = getattr(e, "name", "") or ""
-        if nm:
-            parts.append(nm)
-    return "\n".join(parts)[:limit]
+# P24：``window_text`` / ``MAX_WINDOW_TEXT`` 的实现已下移到 ``uia``——build_action
+# 要在不引入 backend 依赖的前提下从快照自动派生上下文，否则每个集成入口都得各自
+# 记得传。这里保留导入引用，既供本模块使用，也让旧导入路径
+# ``from ai_action_guard.backends.ui_tars import window_text`` 继续可用。
 
 # 提示词刻意写死「只能从元素表选编号」「不许输出坐标」「无法确定就返回 null」：
 # 7B 模型在坐标回归上极易漂移，而编号是快照内唯一可校验的身份锚点。
@@ -165,8 +152,10 @@ class UiTarsDecider:
         action = None
         if element is not None and op in ("invoke", "toggle", "select", "setvalue",
                                           "expand", "collapse", "focus", "click"):
+            # P24：窗口上下文交给 build_action 从快照派生，不再由本模块手拼，
+            # 这样任何调用 build_action(snapshot=...) 的入口都自动带上上下文。
             action = build_action(task, op, element, value, agent=self.agent,
-                                  extra={"window_text": window_text(snapshot)})
+                                  snapshot=snapshot)
         return DecideResult(
             element=element, op=op, value=value, note=note,
             raw=raw, parsed=obj, action=action, messages=messages,

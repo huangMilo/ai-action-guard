@@ -1335,6 +1335,12 @@ class Guard:
             "result": status,
             "backups": backups or [],
         }
+        # P24：GUI 动作缺窗口上下文要留痕。集成方忘记走
+        # build_action(snapshot=...) 时，确认类语义判定会退回「只看按钮名」的
+        # 老口径（P23-C 组正是这样绕过去的）。这里不抬级、不猜测，只标记，
+        # 让「没接线」在审计里显形，收口靠集成方补齐而不是靠猜。
+        if action.type == ActionType.GUI and not (action.metadata or {}).get("window_text"):
+            rec["window_text_missing"] = True
         # 删除后校验结论只挂在删除类记录上，避免污染其他动作的审计字段
         if extras:
             rec.update({k: v for k, v in extras.items() if v is not None})

@@ -425,7 +425,8 @@ class UiaBridge:
 
         action = build_action(norm, op, ref, value, agent=self.agent,
                               extra={"alias_hits": alias_hits, "snap_id": snap.snap_id,
-                                     "remap": remap_info.get("status")})
+                                     "remap": remap_info.get("status")},
+                              snapshot=snap)
 
         def _dry(a: Action) -> None:
             self.last_exec = {"dry_run": True, "element": ref.label(),
@@ -624,7 +625,8 @@ class UiaBridge:
 
         meta = {"alias_hits": alias_hits, "snap_id": snap.snap_id}
         meta.update(extra or {})
-        action = build_action(norm, op, ref, value, agent=self.agent, extra=meta)
+        action = build_action(norm, op, ref, value, agent=self.agent, extra=meta,
+                              snapshot=snap)
 
         def _dry(a: Action, _ref: ElementRef = ref) -> None:
             self.last_exec = {"dry_run": True, "element": _ref.label(),

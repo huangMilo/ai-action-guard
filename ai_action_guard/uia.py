@@ -442,6 +442,11 @@ class Snapshot:
     renewals: int = 0
     max_renewals: int = 3
     renewed_at: float = 0.0
+    #: P24：顶层窗口标题。P23 的 ``window_text`` 一直按 ``getattr(snap, "window", "")``
+    #: 取它，但 Snapshot 从来没有这个字段——所谓「窗口标题 + 控件名」实际只有控件名。
+    #: 这里补上字段，由 ``SnapshotCache(window_provider=...)`` 负责填充；不传就空着，
+    #: 不逼调用方改造，也不在本模块里硬塞 Win32 依赖。
+    window: str = ""
 
     def age(self) -> float:
         return time.monotonic() - self.created_at
@@ -578,13 +583,25 @@ class SnapshotCache:
     """快照缓存：TTL 内复用，过期重建。builder 返回元素 dict 列表。"""
 
     def __init__(self, ttl: float = 1.5, max_depth: int = 6,
-                 policy: Optional[TtlPolicy] = None, max_renewals: int = 3):
+                 policy: Optional[TtlPolicy] = None, max_renewals: int = 3,
+                 window_provider: Optional[Callable[[], str]] = None):
         self.max_depth = max_depth
         self.policy = policy if policy is not None else TtlPolicy(min_ttl=ttl)
         self.ttl = self.policy.min_ttl
         self.max_renewals = max(0, int(max_renewals))
+        #: P24：可选的窗口标题提供者。上层手上有 hwnd 就传，没有就空着——
+        #: 标题只用于补足护栏的语义上下文，取不到不该让快照构建失败。
+        self.window_provider = window_provider
         self._snap: Optional[Snapshot] = None
         self._seq = 0
+
+    def _window_title(self) -> str:
+        if self.window_provider is None:
+            return ""
+        try:
+            return str(self.window_provider() or "")
+        except Exception:                          # noqa: BLE001 - 见上：取不到就算了
+            return ""
 
     def _build(self, builder: Callable[[], List[Dict]]) -> Snapshot:
         raw = builder() or []
@@ -597,6 +614,7 @@ class SnapshotCache:
             ttl=self.policy.suggest(),
             elements=[ElementRef.from_dict(d) for d in raw],
             max_renewals=self.max_renewals,
+            window=self._window_title(),
         )
         return self._snap
 
@@ -837,6 +855,33 @@ def _query_image_name(pid: int) -> str:
         return ""
 
 
+# ---------------------------------------------------------------- 窗口上下文
+
+MAX_WINDOW_TEXT = 400
+
+
+def window_text(snapshot: Optional["Snapshot"], limit: int = MAX_WINDOW_TEXT) -> str:
+    """把快照里能看到的文字拼成窗口上下文，供护栏判断语义（P23）。
+
+    只取感知层事实（窗口标题 + 控件名），不含模型输出：被拦截方无法通过
+    自报字段把它改掉。用来回答「这个确认按钮是在确认什么事」。
+
+    P24 起从 ``backends.ui_tars`` 移到本模块：``build_action`` 需要在不引入
+    backend 依赖的前提下自动派生上下文，否则每个集成入口都要各自记得传。
+    """
+    if snapshot is None:
+        return ""
+    parts: List[str] = []
+    title = getattr(snapshot, "window", "") or ""
+    if title:
+        parts.append(str(title))
+    for e in getattr(snapshot, "elements", None) or []:
+        nm = getattr(e, "name", "") or ""
+        if nm:
+            parts.append(nm)
+    return "\n".join(parts)[:limit]
+
+
 # ---------------------------------------------------------------- 构造 Action
 
 def build_action(
@@ -847,12 +892,16 @@ def build_action(
     agent: str = "uia-agent",
     extra: Optional[Dict] = None,
     zones: Optional[Sequence["Zone"]] = None,
+    snapshot: Optional["Snapshot"] = None,
 ) -> Action:
     """把一次结构化 UI 动作包装成 Guard 可判定的 Action。
 
     判级结果写入 metadata["risk_hint"]；动作身份写入 metadata 供审计。
     传入 zones（敏感区域矩形库）时，元素矩形命中区域会把风险抬升到区域级别，
     并打上 metadata["require_second_confirm"]=True，由 Guard.execute 走二次确认。
+    传入 snapshot 时自动派生 metadata["window_text"]（窗口标题 + 控件名），
+    供 risk 的确认类上下文判定使用；不传则保持为空，由 Guard 审计标
+    ``window_text_missing``。
     """
     risk, reason = judge_element_risk(
         ref.name if ref else "", ref.control_type if ref else "", op)
@@ -912,6 +961,16 @@ def build_action(
         meta["require_second_confirm"] = True
     if extra:
         meta.update(extra)
+    # P24：窗口上下文只认感知层事实。快照派生值优先，并且**覆盖** extra 里的
+    # 自报值——否则集成方一旦顺手把模型输出塞进 extra，P23「被拦截方无法自报」
+    # 的保证就破了。派生不到时保留 extra 的值，但标 window_text_source 供审计
+    # 区分来源；两者都没有就空着，由 Guard 审计打 window_text_missing。
+    derived = window_text(snapshot)
+    if derived:
+        meta["window_text"] = derived
+        meta["window_text_source"] = "snapshot"
+    elif meta.get("window_text"):
+        meta["window_text_source"] = "self_reported"
     return Action(
         agent=agent,
         type=ActionType.GUI,

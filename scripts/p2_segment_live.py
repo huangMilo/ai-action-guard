@@ -342,7 +342,8 @@ def group_d(audit=True):
             raise RuntimeError(f"目标丢失：{box.name}")
         return b.execute(a, ref)
 
-    action = build_action(TASK6, "setvalue", box, "77", agent=b.agent)
+    action = build_action(TASK6, "setvalue", box, "77", agent=b.agent,
+                          snapshot=snap)
     r1 = b.guard.execute(action, executor=_exec)
     mid = state()
     pend = b.guard.pending_snapshot()
