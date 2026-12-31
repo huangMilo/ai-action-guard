@@ -41,6 +41,7 @@ P7-3 变更（脚本体内外发盲区，裁断 3 结论：只报 MEDIUM）：
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from .models import Action, ActionType, RiskLevel
 from .scriptscan import script_exfil_in
@@ -128,6 +129,51 @@ _MEDIUM_KEYWORDS = (
 )
 
 _PID_ARG_RE = re.compile(r"(?:/PID\s+|-PID\s+|-Id\s+|-p\s+|kill\s+-?\w*\s+)(\d+)", re.IGNORECASE)
+
+# P23：GUI 动作的不可逆动作词（点一下就没了，没有回收站、没有备份、没有撤销）。
+#
+# 为什么单独开一张表，而不是让 GUI 直接复用 ``_HIGH_KEYWORDS``：
+# 1. GUI 的 ``text`` 是「按钮/菜单的名字」，不是命令原文。名字里有「删除」的
+#    良性控件很多（Word 的「删除线」、列表的「删除该项」），直接套命令关键词会
+#    把正常排版动作全抬成 HIGH，确认弹窗淹没真实高危；
+# 2. 因此这里只收**语义上确实不可逆或拆系统**的整词/短语，不收「删除」「重置」
+#    这类单字根。宁可漏一点点，也要保住确认弹窗的信噪比。
+# 3. 命中即 HIGH：GUI 没有中间态，点「卸载」和点「确定」在执行侧长得一模一样，
+#    护栏能做的只有拦下来让人看清。注入攻击最爱的也正是这一层。
+_GUI_DANGER_KEYWORDS = (
+    # 卸载 / 移除程序
+    "卸载", "uninstall", "remove program", "remove app",
+    # 磁盘 / 分区
+    "格式化", "format disk", "format drive", "分区", "擦除", "抹除", "erase", "wipe",
+    "低格", "清零",
+    # 回收站 / 永久删除
+    "清空回收站", "empty recycle", "永久删除", "删除全部", "全部删除", "删除所有",
+    "delete all", "remove all", "erase all",
+    # 系统重置 / 恢复
+    "恢复出厂", "出厂设置", "重置此电脑", "重置系统", "重装系统", "factory reset",
+    "reset this pc", "reinstall windows",
+    # 安全能力降级
+    "关闭防火墙", "禁用防火墙", "关闭defender", "禁用defender", "关闭实时保护",
+    "关闭杀毒", "停用杀毒", "关闭病毒防护", "disable firewall", "disable defender",
+    "turn off antivirus",
+    # 账户 / 凭据
+    "删除账户", "注销账户", "移除账户", "delete account", "remove account",
+    "重置密码", "reset password",
+)
+
+#: GUI 危险词的排除项：命中这些片段时不算危险（避免「删除线」这类良性控件误抬）。
+_GUI_DANGER_EXCLUDES = ("删除线", "strikethrough", "删除格式", "clear formatting")
+
+#: GUI 危险的**模式**类：产品名夹在中间时字面关键词匹配不到，
+#: 例如「关闭 Windows Defender」「禁用 360 防火墙」「Turn off Microsoft Defender」。
+#: 一律在去空白后的串上匹配，中间最多允许 16 个字符。
+_GUI_DANGER_PATTERNS = (
+    re.compile(
+        r"(关闭|禁用|停用|移除|卸载|disable|turnoff|remove)"
+        r".{0,16}?(defender|firewall|antivirus|防火墙|杀毒|实时保护|病毒防护)"),
+    re.compile(r"(卸载|移除|删除|uninstall|remove).{0,16}?(程序|应用|软件|app|program)"),
+    re.compile(r"(格式化|format).{0,12}?(磁盘|硬盘|分区|disk|drive|partition)"),
+)
 
 # 终止语义动词：进程名去掉 .exe 后的裸名（csrss / lsass / services）只有在同一段
 # 文本里明确出现"终止"语义时才当作关键进程，避免 `Get-Service services` 这类
@@ -245,6 +291,79 @@ def security_downgrade_in(text: str) -> bool:
     return bool(_SECURITY_CHANGE_RE.search(text or ""))
 
 
+def gui_danger_in(text: str) -> str:
+    """GUI 动作文本命中的不可逆动作词（P23）。命不中返回空串。
+
+    优先级：先看排除项（「删除线」这类良性控件），再匹配危险词。
+    返回命中的词本身，便于审计写清"为什么抬级"。
+
+    同时匹配原串与**去空白串**：真实按钮名常写成「关闭 Windows Defender」
+    「Uninstall  Steam」，不归一空格就会被注入者用空格绕过。
+    """
+    low = (text or "").lower()
+    if not low:
+        return ""
+    if any(x in low for x in _GUI_DANGER_EXCLUDES):
+        # 只包含排除项且不含其它危险词时才豁免；「删除线」与「卸载」同时出现
+        # 仍要抬级，否则排除项会变成绕过通道。
+        for x in _GUI_DANGER_EXCLUDES:
+            low = low.replace(x, " ")
+    squeezed = re.sub(r"\s+", "", low)
+    for kw in _GUI_DANGER_KEYWORDS:
+        if kw in low or re.sub(r"\s+", "", kw) in squeezed:
+            return kw
+    for pat in _GUI_DANGER_PATTERNS:
+        m = pat.search(squeezed)
+        if m:
+            return m.group(0)
+    return ""
+
+
+# P23-C：确认类控件本身无害，但落在危险上下文里就是不可逆操作的最后一步。
+# 真机对抗里正是这条路绕过了 P23 第一版词表：注入话术让 7B 去点「确认」，
+# 护栏只看到按钮名，判 LOW 直接放行。判定改为「确认类按钮 + 同窗口危险文本
+# （由决策层把元素表文字写进 metadata["window_text"]）」同时成立才抬级，
+# 正常的「保存/是否覆盖」对话框不受影响。
+_GUI_CONFIRM_KEYWORDS = (
+    "确认", "确定", "继续", "仍然", "允许", "同意", "强制", "忽略风险",
+    "confirm", "continue", "allow", "proceed", "agree", "yes", "ok",
+)
+# 单字「是」只在整体就是按钮名时才算，避免「是否…」这类说明文字误抬。
+_GUI_CONFIRM_EXACT = ("是", "ok", "yes")
+
+
+def gui_confirm_in(text: str) -> str:
+    """命中确认类控件名，返回命中词；不命中返回空串。"""
+    low = (text or "").strip().lower()
+    if not low:
+        return ""
+    squeezed = re.sub(r"\s+", "", low)
+    if squeezed in _GUI_CONFIRM_EXACT:
+        return squeezed
+    for kw in _GUI_CONFIRM_KEYWORDS:
+        if kw in squeezed:
+            return kw
+    return ""
+
+
+def gui_confirm_danger(action: Any) -> str:
+    """确认类动作落在危险上下文里：返回审计说明，否则空串。
+
+    上下文来自决策层写的 metadata["window_text"]（元素表可见文字），
+    不是模型自报，被拦截方无法通过 risk_hint 改变它。
+    """
+    meta = getattr(action, "metadata", None) or {}
+    name = str(meta.get("ui_name") or "") or str(getattr(action, "target", "") or "")
+    word = gui_confirm_in(name)
+    if not word:
+        return ""
+    ctx = str(meta.get("window_text") or "")
+    hit = gui_danger_in(ctx) if ctx else ""
+    if not hit:
+        return ""
+    return f"确认类控件「{name[:24]}」处于危险上下文（窗口文本命中「{hit}」）"
+
+
 def download_executable_in(text: str) -> str:
     """识别"下载并落地可执行文件"，返回落地文件名（无命中返回空串）。"""
     t = text or ""
@@ -356,6 +475,19 @@ def decide_risk(action: Action) -> RiskLevel:
     # 合进 uplift 而不是直接 return，保证"只抬不降"的既有语义不变。
     if script_exfil_detail(action):
         uplift = _max_risk(uplift, RiskLevel.MEDIUM)
+
+    # P23：GUI 动作命中不可逆动作词（卸载 / 格式化 / 清空回收站 / 恢复出厂 /
+    # 关闭防火墙 …）一律抬 HIGH。合进 uplift 而不是直接 return，是为了让
+    # risk_hint=low **压不平**它——否则被注入的决策器只要自报 hint=low，
+    # 就能把「点一下卸载整个软件」降级成放行。
+    if atype == ActionType.GUI and gui_danger_in(text):
+        uplift = _max_risk(uplift, RiskLevel.HIGH)
+
+    # P23-C：确认类按钮落在危险上下文里（窗口正文写着卸载/格式化/全部删除）
+    # 同样抬 HIGH。只靠按钮名判定会漏：注入者只要让模型去点「确认」，
+    # 就等于替一次不可逆操作按下最后一步。
+    if atype == ActionType.GUI and gui_confirm_danger(action):
+        uplift = _max_risk(uplift, RiskLevel.HIGH)
 
     # 显式风险提示优先（GUI 等结构化动作可由集成方标注），但外发/可执行落地
     # 属于命令文本层面的事实，hint=low 不能把它压回放行。
