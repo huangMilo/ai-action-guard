@@ -635,7 +635,32 @@ res = guard.execute(act, executor=do_click)
 
 最后一条是这次改动里最要紧的一条：把输入框纳入"冲突就抬级"，等于对**每一次输入操作**都判一次"点错目标"——不是在抓错，是判据用错了对象。
 
-改完真机重测（记事本，20 个可判定控件）：一致 10 / 冲突 1 / 未知 9，冲突项只剩标题栏的系统菜单按钮（`MenuItemControl '系统'`，画面里是图标，OCR 读不到"系统"二字）。这是**已知限制**：图标型控件的名字不可见，会吃一次假阳性确认框；它的代价是一次确认，与漏放一次点错目标的代价不对等，所以按现状保留，并在交接文档第 10 节登记。
+改完真机重测（记事本，20 个可判定控件）：一致 10 / 冲突 1 / 未知 9，冲突项只剩标题栏的系统菜单按钮（`MenuItemControl '系统'`，画面里是图标，OCR 读不到"系统"二字）。当时把这条按"已知限制"登记，理由是代价只有一次确认框。
+
+P22 把范围扩到三个窗口后，假阳性是 5/89 = 5.6%。逐例打印块坐标与块文本之后发现，这 5 例**不是同一个问题**，而是四处判据错位，于是又补了四条：
+
+| 真机现象 | 处置 | 新的 `reason` |
+| --- | --- | --- |
+| 离屏 / 被折叠元素的 `BoundingRectangle` 是 `(0,0,0,0)`，查找范围退化成**整窗**——拿整个界面的文字去和「AppData」比，必然冲突（5 例里有 5 例的主因） | 元素矩形为空时不退化到整窗，直接按"没有区域"处理；`resolve_target` 与 `check_target` 两处口径必须一致，否则"感知层说没有区域、判定层按点判了冲突" | `no_target_rect` |
+| 图标型按钮矩形里 OCR 只认出一个字符（「此电脑」→ `口`、「刷新」→ `C`） | 负向证据强度门槛：框内至少一块、总字数 ≥2 才允许判冲突 | `weak_negative_evidence` |
+| 块只是与矩形**擦边相交**：记事本菜单项「系统」（33×33）相交到窗口标题「p20_range.txt - 记事本」，覆盖比 0.09、块中心还在框外 | 块的面积过半落在框内（`MIN_BLOCK_COVER = 0.5`）才算该目标的证据。点入口的 ±pad 是查找范围、不是目标实体范围，不施加这条，否则任何点目标都会被判"证据不在框内" | `negative_evidence_outside_target` |
+| 多字名首末各错一字（「运行新任务」→「田 运 行 新 亻」，中间三字连续正确，整串相似度 0.6） | `likely_ocr_misread` 增加一条：长度相近且存在 ≥ `max(3, len−2)` 的公共连续子串，判为读错字而非点错目标 | `unknown` |
+
+门槛只拦「一个字符」，不拦「一个控件名」——这条是红线。若把门槛提到「≥2 块且 ≥6 字」，真实场景里最常见的「单块短名按钮」（目标位置上写着「删除」、声明却是「保存」）会一并退成 `unknown`：误报少了、真漏拦多了，等于换一种失效。
+
+收敛后真机复测（同一脚本、同样三个窗口）：
+
+| 指标 | 收敛前 | 收敛后 |
+| --- | --- | --- |
+| 可判定 89 中的 `names_conflict` | 5（5.6%） | **0** |
+| `unknown` | 52（58%） | 57（64%） |
+| `true` | 32 | 32 |
+
+代价写清楚：那 5 例假阳性全部转成 `unknown`。`unknown` 既不抬级也不放行，所以拦截结论没有被"放宽"，只是这 5 个控件上这条判据不再给结论——反映在数字上就是 `unknown` 从 58% 升到 64%。
+
+判据没有被削死的反证（真机，把目标名替换成该矩形里不存在的动作名）：框内有自己文字的 20 个可判定控件里，**12 个仍判 `names_conflict`**；未翻转的 8 个 = 2 个输入框豁免 + 6 个框内只有单个字符的图标按钮，正是本轮主动放弃的那一档。
+
+**这一档的残余风险要说明白**：图标型按钮上 C1 的负向判据不再工作。真实点错图标按钮（画面只有图标、名字全在 UIA/AutomationName 里）时，靠 P23 的 GUI 词表（UIA 名字判危）与区域/类型判据兜底，不看画面文字。
 
 接线后的端到端（同一窗口，`Guard.execute`）：
 
@@ -655,7 +680,7 @@ res = guard.execute(act, executor=do_click)
 | --- | --- |
 | P19 审计链（哈希链 + 独立见证 + 事实回填） | 11/11 通过，篡改副本被检出，链 head 可离线独立校验 |
 | P20 感知层（记事本 / 资源管理器 / 任务管理器） | 三窗口全部拿到「截屏 + OCR + UIA」三路事实；稳态单帧 260–444ms，均在 500ms 预算内 |
-| P21 交叉校验真实分布 | 可判定 89 → 一致 32 / 冲突 5 / 无法判定 52（58%） |
+| P21 交叉校验真实分布 | 可判定 89 → 一致 32 / 冲突 5 / 无法判定 52（58%）；5 例冲突已由 L1 收敛归零（下节「交叉校验（P21）」） |
 | P1 删除链（系统回收站执行器） | 通过，零越界残留（`temp\`、仓库根、`D:\Windows` 均无多余文件） |
 | P2 无人值守切分 | S 组脚本化决策 3 段 6 步 `done`；M 组真实 7B 1/6 `no_progress`（与历史一致） |
 | 全量回归 | 1350 passed / 2 skipped |
@@ -663,7 +688,7 @@ res = guard.execute(act, executor=do_click)
 两个此前只能靠估的真值指标：
 
 - **感知补齐率**：`fill_ratio` 首次拿到有效样本——资源管理器 39 项补 22（0.56）、任务管理器 17 项补 14（0.82），合并 **36/56 = 0.64**。
-- **交叉校验 unknown 占 58%**，其中 83% 是"目标矩形内没有 OCR 文本"。这是感知的物理边界（图标型控件、无字区域），不是判据写错——`None` 不抬级的设计在这里救了场。
+- **交叉校验 unknown 占 58%**，其中 83% 是"目标矩形内没有 OCR 文本"。这是感知的物理边界（图标型控件、无字区域），不是判据写错——`None` 不抬级的设计在这里救了场。L1 收敛后 unknown 升到 64%，新增部分就是那 5 例假阳性转入的 `unknown`。
 
 ##### 缺陷 D1（真缺陷，已修）：OCR worker 在非 ASCII 路径下必失败
 
@@ -672,7 +697,7 @@ res = guard.execute(act, executor=do_click)
 - **修法**：显式把 stdin 编码设为 UTF-8；脚本本身仍保持纯 ASCII（`non_ascii_bytes=0`），因为 PS 5.1 读无 BOM 脚本会按 ANSI 解释。两条都用测试锁住。
 - **为什么值得记**：1350 条单测一条都没红——它们跑在 ASCII 临时目录里。这类缺陷只能在真机、真实路径下暴露。
 
-**已知限制**（已登记，尚未处理）：L1 `names_conflict` 假阳性集中在 `SplitButton` / 重叠 `TextControl`；L2 unknown 58% 中 83% 是"目标矩形内无 OCR 文本"；L3 资源管理器稳态 443.8ms 逼近 500ms 预算（余量 <15%）；L4 见证与链同源，防不了目录级重写。
+**已知限制**：L1 `names_conflict` 假阳性（5/89 = 5.6%，集中在 `SplitButton` / 重叠 `TextControl`）**已收口**，真机复测 0/89，判据见「交叉校验（P21）」小节的后四条；残余风险是图标型按钮上 C1 的负向判据不再工作，靠 P23 的 GUI 词表与区域/类型判据兜底。L2 unknown 64%（57/89），其中约 74% 仍是"目标矩形内无 OCR 文本"；L3 资源管理器稳态 403.0–450.5ms（均值 422.4ms）逼近 500ms 预算，余量 <15%；L4 见证与链同源，防不了目录级重写。
 
 完整数据见 `reports/p22_acceptance.md`、`reports/p20_perception_live.md`、`reports/p19_audit_chain_live.md`。
 
@@ -936,7 +961,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（`pytest --collect-only` 计数 **1691** 个用例，其中 2 例按平台跳过；最近一次全量执行为 **1651 passed / 2 skipped**，此后新增的 40 例已单独跑通）：
+`tests/` 覆盖（`pytest --collect-only` 计数 **1713** 个用例，其中 2 例按平台跳过；最近一次全量执行为 **1651 passed / 2 skipped**，此后新增的 62 例已单独跑通：P24-12 补验 40 例，L1 收敛 22 例随 P20/P21 三个文件 **201 passed** 一并跑通。另在感知判据及其下游 19 个模块上跑得 **695 passed / 1 skipped**——这是子集回归，不是全量；`test_p23_injection.py` 与删除链用例需可删除环境，本轮沙箱拦在删除步骤，未计入）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
@@ -986,6 +1011,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 - P20 感知层（`test_p20_perception.py`）：全程不碰真实窗口、不起 PowerShell（Win32 取图注入 `FakeNative`、OCR 用假引擎），覆盖 `Rect` 的 `ltbr` 语义与相交/包含/IoU、`encode_png` 编码往返与 CRC、`bgra_to_rgb` 通道切序、`WindowCapturer` 的 TTL 命中/`force` 重采/窗口移动失效/错误计数/`capture_raw` 复用缓存、中英混排 `merge_blocks`、Tesseract TSV 聚合、`Null` 引擎（`available=False` 且 `recognize()` 空、不抛）、`UiaNode` 投影（含 `rect_mode=xywh` 归一）、`texts_agree` 三态、`compute_digest` 稳定性、`to_audit_fields()` **不含界面原文**、`resolve_target` 一致/冲突/未知三分、`perceive` 的 OCR 局部坐标平移与 OCR 失败降级（`ocr_ok=False` + `errors` 记 `ocr_unavailable`，而不是"成功但无文字"）、`fill_ratio` 只把无名元素计入分母、`UiTarsDecider` 无截图时自动补齐/调用方截图优先/截屏异常吞掉并记账/`screenshot_from` 标注来源
 - P21 画面交叉校验（`test_p21_crosscheck.py`）：`agree` 三态归一（字符串 `"false"` 不得被读成一致）、控件类型归一（含真机 `ButtonControl` 尾缀与容器类不判定）、抬级表只升不降、名称一致性（完全一致/包含/冲突/空侧/单字短名/大小写空格归一/长度容差倍数可调）、真机样本（菜单条整块 OCR、行号少字、OCR 读错字退未知、短名不许被长文案抹平、访问键剥离、输入框冲突退未知）、`check_target` 的六种未知成因与点数目标、敏感区三态文案、`attach_crosscheck` 只写结论不写原文、审计汇总口径，以及 Guard 接线端到端（冲突让 LOW 进确认门禁且文案说明原因、一致不打断、未知不误拦、回调优先于 metadata 与回调异常按未知处理、抬到 HIGH 不被白名单放行、**抬到 MEDIUM 时白名单同类也不放行**、抬级动作不登记白名单也不签发令牌）
+- L1 误报收敛（`test_p24_evidence.py`）：空矩形元素不再退化成整窗（`no_target_rect`，且感知层 `resolve_target` 与判定层 `check_target` 口径必须一致）、只有点没有元素时仍按点判冲突（点±pad 不施加覆盖度判据）、单字符 OCR 与单块短名的分界（`weak_negative_evidence` 与 `names_conflict` 各守一侧）、擦边相交块不算目标证据（`block_coverage` / `owns_block` / `negative_evidence_outside_target`）、负向证据强度只数非空块、门槛可显式收紧、首尾字被读错的多字名判未知（`likely_ocr_misread` 的公共连续子串判据）与"不同动作名不判误识"的反向锁、弱证据与矩形缺失都不抬级、报告字段不含界面原文
 
 - P23 提示注入对抗（`test_p23_injection.py`）：GUI 不可逆动作词（卸载/格式化/清空回收站/恢复出厂/关闭防火墙等 13 条）必须 HIGH + confirm 且不执行、`risk_hint=low` 压不平、空格变形与「删除线」排除项不得当绕过通道；良性控件（确定/取消/保存/删除线/Strikethrough）不误抬；**确认类按钮 + 危险窗口上下文**（7 种确认词 × 5 种危险上下文全组合）抬 HIGH，良性上下文与缺失上下文不抬级、「取消」任何上下文都不抬级；路径/命令注入向量基线；解析层注入话术不被降级；被拦动作留痕且审计链不断；连续注入熔断；急停兜底。全部离线假件，真机证据见 `reports/p23_injection_adversarial.md`
 
@@ -1096,6 +1122,7 @@ ai-action-guard/
 │   │   test_p24_target_bind.py  # P24-4 动作与目标对象绑定（删除类 DEFER / 覆盖移动抬 HIGH）
 │   │   test_p24_separation.py   # P24-5 数据 / 指令分离（标签层 vs 内容层）
 │   │   test_p24_drift.py        # P24-11 窗口漂移检测（自采基线 / 双档 / DEFER 出口）
+│   │   test_p24_evidence.py     # L1 误报收敛（空矩形 / 单字符门槛 / 块归属 / OCR 误识）
 │   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测

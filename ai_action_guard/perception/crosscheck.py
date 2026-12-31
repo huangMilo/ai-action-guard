@@ -83,6 +83,29 @@ MIN_NAME_LEN = 2
 #: 画面里确实出现了这个名字算一致，没出现一律按无法判定处理。
 WEAK_CONTROL_TYPES = frozenset({"edit", "document"})
 
+#: 负向证据下限：把「名字对不上」判成 ``names_conflict``（也就是抬级）之前，
+#: 目标矩形内必须有多少**可比**文字。
+#:
+#: 真机依据（explorer 单窗 7 个假阳性逐例剖析）：图标型按钮的矩形里 OCR 只能
+#: 认出一个字符——「此电脑」的 SplitButton 读成 ``口``、「刷新」按钮读成 ``C``。
+#: 把一个孤立字符当成「画面上写的是别的东西」，是拿 OCR 的噪声判 agent 点错目标。
+#: 门槛只拦「一个字符」这一档，**不拦「一个词」**：真实点错目标时，矩形内至少
+#: 能读到一个完整控件名（≥2 字），P21 的拦截能力不受影响。
+#:
+#: 反过来说，若把门槛提到「≥2 块且 ≥6 字」，真实场景里最常见的「单块短名按钮」
+#: （如目标位置上写着「删除」，声明却是「保存」）会一并退成 unknown——误报少了，
+#: 真漏拦多了，这不是收敛而是换一种失效。
+MIN_CONFLICT_BLOCKS = 1
+MIN_CONFLICT_CHARS = 2
+
+#: 一个 OCR 块**属于**目标矩形的最小面积覆盖比。
+#:
+#: ``blocks_in`` 用的是"相交"，对紧凑控件会把邻居的文字一起框进来：真机上
+#: 记事本菜单项「系统」（33×33）相交到的块是窗口标题，覆盖比只有 0.09、块中心
+#: 还在矩形外——拿窗口标题去证「系统」这个菜单项点错了，证据根本不属于它。
+#: 要求块面积过半落在矩形内，才认它是该目标的画面证据。
+MIN_BLOCK_COVER = 0.5
+
 #: OCR 字符级相似度门槛与局部窗口最小长度。
 #:
 #: 真机中文 OCR 会把「编辑(E)」读成「编 辑 旧」、「取消」读成「取 氵 肖」，
@@ -133,6 +156,38 @@ def is_weak_judgeable(control_type: str) -> bool:
     否决它等于否决每一次输入操作。
     """
     return normalize_control_type(control_type) in WEAK_CONTROL_TYPES
+
+
+def negative_evidence_strength(blocks: Iterable[OcrBlock]) -> Tuple[int, int]:
+    """目标区域内参与比对的（有效块数, 规范化后总字数）。
+
+    只数非空块：OCR 有时返回空文本块（纯图形），把它算进「画面写出了别的字」
+    的证据里，等于用空白当反证。
+    """
+    count = 0
+    chars = 0
+    for block in blocks:
+        if block.is_empty():
+            continue
+        text = normalize_text(block.text)
+        if not text:
+            continue
+        count += 1
+        chars += len(text)
+    return count, chars
+
+
+def has_negative_evidence(blocks: Iterable[OcrBlock], *,
+                          min_blocks: int = MIN_CONFLICT_BLOCKS,
+                          min_chars: int = MIN_CONFLICT_CHARS) -> bool:
+    """目标区内的文字量是否足以支撑「点错目标」这个结论。
+
+    这是负向证据的**强度门槛**：判据不是「有没有看到别的字」，而是「看到的东西
+    够不够构成一次陈述」。不够就退成 ``unknown``（``weak_negative_evidence``）——
+    不抬级，也不放行替 agent 担保。
+    """
+    count, chars = negative_evidence_strength(blocks)
+    return count >= int(min_blocks) and chars >= int(min_chars)
 
 
 #: 尾部访问键：「编辑(E)」「文件(&F)」「确定[O]」这类键盘加速键标注。
@@ -187,18 +242,28 @@ def best_local_ratio(a: str, b: str) -> float:
 def likely_ocr_misread(a: str, b: str) -> bool:
     """像不像「OCR 读错了字」而不是「点错了目标」。
 
-    判据很窄：两侧长度只差一个字、首字相同、且局部相似度过半。中文 OCR 把
-    「取消」读成「取 氵 肖」、「确定」读成「确 疋」都是这个形状。命中它时结论
-    退成 ``None``——不抬级（不冤枉 agent），也不放行（不替 agent 担保）。
+    判据有两条，都要求两侧长度只差一个字以内：
+
+    - 首字相同、局部相似度过半。中文 OCR 把「取消」读成「取 氵 肖」、「确定」
+      读成「确 疋」都是这个形状；
+    - 首字被读错，但中间有一长段连续相同。真机「运行新任务」被读成
+      「田 运 行 新 亻」——5 个字首末各错一个，中间三字连续正确，整串相似度
+      0.6 落在"像但不完全像"的区间。这不是点错目标，是同一串字被认错。
+
+    命中任一条时结论退成 ``None``——不抬级（不冤枉 agent），也不放行
+    （不替 agent 担保）。
     """
     a, b = normalize_text(a), normalize_text(b)
     if not a or not b:
         return False
     if abs(len(a) - len(b)) > 1:
         return False
-    if len(a) < MIN_NAME_LEN or a[0] != b[0]:
+    if len(a) < MIN_NAME_LEN:
         return False
-    return best_local_ratio(a, b) >= 0.5
+    if a[0] == b[0] and best_local_ratio(a, b) >= 0.5:
+        return True
+    match = SequenceMatcher(None, a, b).find_longest_match(0, len(a), 0, len(b))
+    return match.size >= max(3, min(len(a), len(b)) - 2)
 
 
 def normalize_agree(value: Any) -> Optional[bool]:
@@ -340,13 +405,47 @@ class CrossCheckReport:
 
 def _search_rect(snapshot: PerceptionSnapshot, node: Optional[UiaNode],
                  point: Optional[Tuple[int, int]], pad: int) -> Rect:
-    """目标查找范围：元素矩形优先，其次点±pad，最后整窗。"""
+    """目标查找范围：元素矩形优先，其次点±pad，最后整窗。
+
+    元素存在但矩形为空时返回零面积矩形（即"没有可查区域"），不退化成整窗：
+    零面积元素在画面上没有位置，整窗文字与它无关。
+    """
     if node is not None and tuple(node.rect) != (0, 0, 0, 0):
         return node.screen_rect
     if point is not None:
         return Rect(int(point[0]) - pad, int(point[1]) - pad,
                     int(point[0]) + pad, int(point[1]) + pad)
+    if node is not None:
+        return Rect(0, 0, 0, 0)
     return snapshot.rect
+
+
+def _rect_missing(node: Optional[UiaNode]) -> bool:
+    """目标元素是否"存在但画面上没有区域"（离屏/折叠/未布局）。
+
+    只看元素：同时给了 ``point`` 也不改判。``resolve_target`` 的口径是元素
+    优先——元素是声明侧的目标身份，点是落点；两者不一致时以元素为准，否则
+    两处判据会各说一套（"感知层说没有区域、判定层却按点判了冲突"）。
+    """
+    return node is not None and tuple(node.rect) == (0, 0, 0, 0)
+
+
+def block_coverage(block: OcrBlock, rect: Rect) -> float:
+    """块面积中落在 ``rect`` 内的比例（0~1）。"""
+    box = block.rect
+    inter = box.intersect(rect)
+    if inter is None:
+        return 0.0
+    area = box.width() * box.height()
+    if area <= 0:
+        return 0.0
+    return (inter.width() * inter.height()) / float(area)
+
+
+def owns_block(block: OcrBlock, rect: Rect, *,
+               min_cover: float = MIN_BLOCK_COVER) -> bool:
+    """该块是否**属于**目标矩形（而不是只是擦边相交）。"""
+    return block_coverage(block, rect) >= float(min_cover)
 
 
 def _any_block_agree(name: str, blocks: Sequence[OcrBlock], *,
@@ -396,6 +495,9 @@ def check_target(snapshot: Optional[PerceptionSnapshot], *,
 
     if not snapshot.ocr_ok:
         return CrossCheckReport(agree=None, reason="ocr_unavailable", **common)
+    if _rect_missing(node):
+        # 元素有名字、但画面上没有它的区域：无从比较，不是冲突。
+        return CrossCheckReport(agree=None, reason="no_target_rect", **common)
     if fact.agree is None:
         # 有画面但目标区没字 / 声明侧没名字：都是"未知"，原因沿用 P20 的口径
         return CrossCheckReport(agree=None, reason=fact.reason or "unknown", **common)
@@ -406,7 +508,15 @@ def check_target(snapshot: Optional[PerceptionSnapshot], *,
     if not normalize_text(name):
         return CrossCheckReport(agree=None, reason="uia_no_name", **common)
 
-    blocks = snapshot.blocks_in(_search_rect(snapshot, node, point, pad))
+    area = _search_rect(snapshot, node, point, pad)
+    raw_blocks = snapshot.blocks_in(area)
+    if node is not None and tuple(node.rect) != (0, 0, 0, 0):
+        # 有元素矩形时，只有"过半落在框内"的块才属于它；擦边相交的邻居文字
+        # 不算它的证据。点入口的 ±pad 只是查找范围、不是目标实体范围，
+        # 不施加这条（否则任何点目标的证据都会被判成"不在框内"）。
+        blocks = [b for b in raw_blocks if owns_block(b, area)]
+    else:
+        blocks = raw_blocks
     kw = dict(min_ratio=min_ratio, length_tolerance=length_tolerance)
     if _any_block_agree(name, blocks, **kw):
         return CrossCheckReport(agree=True, reason="names_match", **common)
@@ -418,6 +528,17 @@ def check_target(snapshot: Optional[PerceptionSnapshot], *,
         # 输入框/文档区的名字不是它自己显示的字：画面里没出现只能算"看不见"，
         # 不能算"对不上"。这类控件的负向证据一律不采信。
         return CrossCheckReport(agree=None, reason="name_not_visible_in_control",
+                                **common)
+    if verdict is False and not blocks:
+        # 矩形内没有一块文字属于这个目标（相交到的都是别人的字）：没有证据，
+        # 不是"证据显示点错了"。
+        return CrossCheckReport(agree=None,
+                                reason="negative_evidence_outside_target",
+                                **common)
+    if verdict is False and not has_negative_evidence(blocks):
+        # 目标区内的文字量不足以构成一次陈述（真机上常见：图标按钮只被认出一个
+        # 字符）。按未知处理，不抬级。
+        return CrossCheckReport(agree=None, reason="weak_negative_evidence",
                                 **common)
     return CrossCheckReport(
         agree=verdict,

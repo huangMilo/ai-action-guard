@@ -235,6 +235,11 @@ class PerceptionSnapshot:
 
         元素矩形优先用作查找范围；没有元素时退化用点（±pad 的方框）。
         OCR 在该范围内取不到文本时 ``agree=None``——即"未知"，不猜。
+
+        **元素矩形为空时不再退化到整窗**：零面积矩形意味着这个元素在画面上
+        没有区域（离屏、被折叠、尚未布局）。此时拿整窗文字去和它的名字比，
+        等于用界面其它地方的字判它"点错目标"——判据用错了对象。P22 验收里
+        explorer 的 5/7 例 ``names_conflict`` 假阳性就是这个退化造成的。
         """
         point: Optional[Point] = None
         node: Optional[UiaNode] = None
@@ -253,6 +258,12 @@ class PerceptionSnapshot:
             search = node.screen_rect
         elif point is not None:
             search = Rect(point[0] - pad, point[1] - pad, point[0] + pad, point[1] + pad)
+        elif node is not None:
+            # 元素在画面上没有区域：没有可查范围，也就没有「这个元素写着什么」
+            # 这一事实。返回未知，而不是把整窗文字当它的画面事实。
+            return TargetFact(uia_node=node, name_from_uia=node.name,
+                              name_from_ocr="", agree=None,
+                              reason="no_target_rect", ocr_block_count=0)
         else:
             search = self.rect
 
