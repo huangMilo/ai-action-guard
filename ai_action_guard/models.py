@@ -74,6 +74,8 @@ class GuardDecision:
     matched_blacklist: str = ""
     wildcard_count: int = 0
     wildcard_samples: List[str] = field(default_factory=list)
+    #: P21 交叉校验结论（审计字段字典）。空字典表示这条动作没做画面校验。
+    crosscheck: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

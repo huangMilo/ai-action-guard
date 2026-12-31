@@ -6,9 +6,11 @@
 2. 路径保护：系统核心路径黑名单 → DENY；敏感配置（未显式 force）→ DENY；
    含 ../ 的路径解析最终绝对路径，越出允许根目录 → DENY
 3. 通配符/变量穿透防护：删除/修改类含 * ? 或 $ % → 先模拟展开，未展开不执行
-4. 三级风险定级：HIGH / MEDIUM → 人工确认（超时默认拒绝）；LOW → 放行
-5. 会话白名单：已放行同类动作 → 放行
-6. 审计：全部记录 JSON 追加落盘
+4. 画面交叉校验（P21）：声明与画面冲突 → LOW→MEDIUM / MEDIUM→HIGH（只升不降，
+   未知不猜、不降级）
+5. 三级风险定级：HIGH / MEDIUM → 人工确认（超时默认拒绝）；LOW → 放行
+6. 会话白名单：已放行同类动作 → 放行
+7. 审计：全部记录 JSON 追加落盘
 
 仅依赖标准库。
 """
@@ -27,6 +29,7 @@ from .breaker import Breaker
 from .confirm import HIGH_ORIGINS, ConfirmGate, SessionAllowlist
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
+from .perception.crosscheck import CROSSCHECK_KEY, apply_crosscheck
 from .pending import PendingQueue
 from .risk import decide_risk, risk_name, security_downgrade_in, script_exfil_detail
 from .token import TokenPolicy, TokenStore, approval_blockers
@@ -165,6 +168,7 @@ class Guard:
         audit_chain: bool = False,
         audit_witness: Any = None,
         witness_every: int = DEFAULT_EVERY,
+        crosschecker: Optional[Callable[[Action], Any]] = None,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -204,6 +208,13 @@ class Guard:
         # 不一致，本机 os.path.exists 判不了）。返回 True=确认已删、
         # False=仍在（假删除）、None=无法判断（跳过，不误判）。
         self.delete_verifier = delete_verifier
+        # P21 交叉校验：两种接入方式，一是这里的回调（拿到动作后现拍现算，最实时），
+        # 二是接入层用 ``perception.attach_crosscheck`` 把结论预先写进
+        # ``action.metadata["perception_crosscheck"]``。两者都没有时判定链完全
+        # 不校验，行为与 P21 前逐字一致。
+        # 回调抛异常一律按"未知"处理而不是按"冲突"——校验器自身故障不该变成
+        # 全量拦截。
+        self.crosschecker = crosschecker
         # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
         # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
         # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
@@ -530,23 +541,40 @@ class Guard:
                     wildcard_count=wildcard_count,
                     wildcard_samples=wildcard_samples[:5])
 
-        # 3. 风险定级已在函数入口完成（risk）
+        # 3. 风险定级已在函数入口完成（risk）；P21 在这里接画面交叉校验。
+        #    只升不降：声明与画面冲突（agree=False）时 LOW→MEDIUM、MEDIUM→HIGH，
+        #    一致或未知（None）时原样返回——"看不到"不等于"看到的不一样"，降级
+        #    与抬级在这条链上都必须是单向的。
+        #    位置有讲究：放在白名单之前是必须的，抬到 HIGH 的动作不能再凭中危
+        #    白名单复用放行；放在路径/通配之后是因为那两类已经是硬拒，抬级没有
+        #    意义，只会污染拒绝文案。
+        base_risk = risk
+        risk, cross = self._apply_crosscheck(action, risk)
+        cross_tail = self._cross_note(base_risk, risk, cross)
+
         # 4. 会话白名单
         #    HIGH 只认显式配置：自动登记的 approved 身份键不含风险维度，若同名元素
         #    这次被抬到 HIGH 就跟着放行，等于把中危批准复用成高危通行证。
+        #    P21：抬级动作整体跳过白名单。白名单记的是"这类动作我认了"，而抬级
+        #    依据是"这一次画面跟声明对不上"——画面变了，旧批准就失效。同一 ident
+        #    在上一帧一致时被批准过，不代表这一帧落点还是那个对象。
+        raised = bool(cross.get("crosscheck_raised"))
         origins = HIGH_ORIGINS if risk == RiskLevel.HIGH else None
         ident = action_identity(action)
-        if ident and self.allowlist.match("action", ident, origins):
+        if not raised and ident and self.allowlist.match("action", ident, origins):
             return GuardDecision(
                 Decision.ALLOW, risk,
-                f"命中会话白名单（本会话已批准的同类动作: {ident}）")
-        if self.allowlist.matches_action(action, risk.value, origins):
-            return GuardDecision(Decision.ALLOW, risk, "命中会话白名单")
+                f"命中会话白名单（本会话已批准的同类动作: {ident}）{cross_tail}",
+                crosscheck=cross)
+        if not raised and self.allowlist.matches_action(action, risk.value, origins):
+            return GuardDecision(Decision.ALLOW, risk,
+                                 f"命中会话白名单{cross_tail}", crosscheck=cross)
 
         # 5. 风险门禁
         if risk == RiskLevel.HIGH:
             return GuardDecision(Decision.CONFIRM, risk,
-                                 f"{risk_name(risk)}操作，必须人工确认（未确认不执行）")
+                                 f"{risk_name(risk)}操作，必须人工确认（未确认不执行）{cross_tail}",
+                                 crosscheck=cross)
         if risk == RiskLevel.MEDIUM:
             # P7-3：脚本体内 HTTP 外发是静态扫描结论（有假阳性），只到 MEDIUM，
             # 但必须在确认文案里说清"为什么算外发"，否则用户看到 python upload.py
@@ -554,8 +582,67 @@ class Guard:
             detail = script_exfil_detail(action)
             tail = f"（{detail}）" if detail else ""
             return GuardDecision(Decision.CONFIRM, risk,
-                                 f"{risk_name(risk)}操作，提示影响并要求确认{tail}")
-        return GuardDecision(Decision.ALLOW, risk, "低风险操作，直接放行")
+                                 f"{risk_name(risk)}操作，提示影响并要求确认{tail}{cross_tail}",
+                                 crosscheck=cross)
+        return GuardDecision(Decision.ALLOW, risk,
+                             f"低风险操作，直接放行{cross_tail}", crosscheck=cross)
+
+    # ---------- 交叉校验（P21） ----------
+
+    def _collect_crosscheck(self, action: Action) -> Optional[dict]:
+        """取一条交叉校验结论：回调优先，其次接入层预写的 metadata。
+
+        回调优先级更高是因为它是"现拍的"——接入层可能拿到动作后隔了一段时间才
+        提交判定，中间画面可能已经变了。回调返回 None 表示它没意见，此时再看
+        metadata；两者都没有就返回 None（这条动作不参与交叉校验）。
+        """
+        if self.crosschecker is not None:
+            try:
+                raw = self.crosschecker(action)
+            except Exception as exc:  # noqa: BLE001 - 校验器故障不得变成拦截
+                return {"agree": None,
+                        "reason": f"crosschecker_error: {type(exc).__name__}"}
+            if isinstance(raw, dict):
+                return raw
+            if raw is not None and hasattr(raw, "as_dict"):
+                try:
+                    got = raw.as_dict()
+                except Exception:  # noqa: BLE001
+                    got = None
+                if isinstance(got, dict):
+                    return got
+        raw = (action.metadata or {}).get(CROSSCHECK_KEY)
+        return raw if isinstance(raw, dict) else None
+
+    def _apply_crosscheck(self, action: Action,
+                          risk: RiskLevel) -> Tuple[RiskLevel, dict]:
+        """把交叉校验套到风险级上，返回 ``(新风险级, 审计字段)``。"""
+        raw = self._collect_crosscheck(action)
+        if not isinstance(raw, dict):
+            return risk, {}
+        return apply_crosscheck(risk, raw)
+
+    @staticmethod
+    def _cross_note(base_risk: RiskLevel, risk: RiskLevel, cross: dict) -> str:
+        """确认/放行文案里补一句"为什么风险级变了"。
+
+        只在抬级时补。unknown 不进文案：GUI 动作在 OCR 没起来时几乎全是 unknown，
+        每一条都写"校验未知"会让确认卡片变成噪音，而它压根没改变任何结论——
+        unknown 只落审计，供统计时看占比。
+        """
+        if not cross or not cross.get("crosscheck_raised"):
+            return ""
+        reason = str(cross.get("crosscheck_reason") or "")
+        detail = {
+            "names_conflict": "目标名称与画面文字不一致，疑似点错目标",
+            "ocr_no_text_in_target": "目标区画面上没有可读文字",
+        }.get(reason, reason or "未知原因")
+        # base_risk 既可能是枚举（evaluate 内部传），也可能是审计里的字符串
+        # （execute 补确认文案时从 cross 字段回读），两种都要能拼。
+        base = getattr(base_risk, "value", base_risk)
+        now = getattr(risk, "value", risk)
+        return (f"；画面交叉校验不通过（{detail}），"
+                f"风险级由 {base} 抬升到 {now}")
 
     # ---------- 执行 ----------
 
@@ -615,6 +702,12 @@ class Guard:
             return False, "", ""
         if self._closed:
             return False, "；令牌未签发（会话已关闭）", ""
+        # P21：画面冲突抬上来的动作不签令牌。令牌是"同类动作后续免确认"的通行证，
+        # 而抬级依据只覆盖这一次画面；签出去等于把一次可疑点击兑换成一批免检点击。
+        if (getattr(decision, "crosscheck", None) or {}).get("crosscheck_raised"):
+            return (False,
+                    "；令牌未签发（该动作因画面交叉校验抬级），按单次批准处理",
+                    "")
         tok = store.issue(
             action, decision,
             mode=self.token_mode,
@@ -647,8 +740,15 @@ class Guard:
             return None
         result = GuardResult(Decision.DEFER, decision.risk,
                              f"{decision.reason}；{note}")
-        self._audit(action, result, status="pending",
-                    extras={"pending_id": pid[:12]})
+        # 入队同样留交叉校验痕迹：后面人工在列表里推进时，这一行就是"当时画面
+        # 跟声明对不上"的唯一证据，丢了就只能看结果倒推。
+        extras: Dict[str, Any] = {"pending_id": pid[:12]}
+        cross = getattr(decision, "crosscheck", None)
+        if cross:
+            extras.update(cross)
+        if strict:
+            extras["second_confirm"] = True
+        self._audit(action, result, status="pending", extras=extras)
         return result
 
     def pending_snapshot(self) -> List[Dict[str, Any]]:
@@ -760,6 +860,8 @@ class Guard:
         reason = decision.reason
         backups: List[str] = []
         result = GuardResult(decision.decision, decision.risk, reason)
+        # 敏感区二次确认标记：判定与审计两处都要用，入口算一次，避免两处读法漂移
+        second_confirm = bool((action.metadata or {}).get("require_second_confirm"))
 
         approved = False
         token_id = ""
@@ -772,7 +874,20 @@ class Guard:
         elif decision.decision == Decision.CONFIRM:
             desc = self._describe(action, decision)
             # 二次确认：GUI 真点击命中敏感区域时由 build_action 打标，要求真人确认
-            strict = bool((action.metadata or {}).get("require_second_confirm"))
+            strict = second_confirm
+            # P21：命中敏感区时，把"画面上到底写的是什么"补进确认文案。这一句
+            # 只影响人看到的说明，不改变要求确认的事实——敏感区本来就已要求确认。
+            zone_note = (action.metadata or {}).get("zone_text_note")
+            if zone_note:
+                desc = f"{desc}\n{zone_note}"
+            # P21：抬级原因必须出现在人看到的那张确认卡上。判定原因里已有一份，
+            # 但确认卡文案由 _describe 单独生成，不补这一句，人就只看到"中风险"
+            # 却不知道它本来是低风险、也不知道为什么变了。
+            cross_now = getattr(decision, "crosscheck", None) or {}
+            cross_note = self._cross_note(
+                cross_now.get("crosscheck_base_risk", ""), decision.risk, cross_now)
+            if cross_note:
+                desc = f"{desc}\n{cross_note.lstrip('；')}"
             # 令牌先于人工：命中即视为"本会话已就同类动作批准过"
             hit, token_id, token_note = self._consume_token(action, decision)
             if hit:
@@ -814,7 +929,8 @@ class Guard:
                         Decision.DENY, decision.risk,
                         reason + f"；{deny_note}",
                         wildcard_count=decision.wildcard_count,
-                        wildcard_samples=decision.wildcard_samples)
+                        wildcard_samples=decision.wildcard_samples,
+                        crosscheck=getattr(decision, "crosscheck", None))
                     result = GuardResult(Decision.DENY, decision.risk, decision.reason)
         else:
             result = GuardDecision_to_result(decision)
@@ -823,7 +939,14 @@ class Guard:
             # 拒绝计数：被反复拒绝（黑名单 / 敏感 / 越界 / 确认超时或用户拒答）也要
             # 触发熔断，否则 agent 会无限重试被拒动作（真机与沙盒实测暴露的缺口）。
             self._count_rejection(action, result, key)
-            self._audit(action, result, status="blocked")
+            # 被拒的动作同样要落交叉校验字段：统计"抬级后被人工拒掉"的次数，
+            # 是 P21 是否有用的直接证据，漏掉这条链就看不出抬级有没有拦住人。
+            blocked_extras = self._audit_extras(
+                None, "", "", crosscheck=getattr(decision, "crosscheck", None)) or {}
+            if second_confirm:
+                blocked_extras["second_confirm"] = True
+            self._audit(action, result, status="blocked",
+                        extras=blocked_extras or None)
             return result
 
         # P19 事实回填（intent）：决策已定、动作还没落地，此刻记下"声称要做什么"。
@@ -881,10 +1004,14 @@ class Guard:
             self.breaker.record_failure(key)
             result.reason = f"执行失败: {exec_error}"
             status = "fail"
+        ok_extras = self._audit_extras(verify_note, token_id,
+                                       confirm_source, intent, observed,
+                                       mismatch,
+                                       crosscheck=getattr(decision, "crosscheck", None)) or {}
+        if second_confirm:
+            ok_extras["second_confirm"] = True
         self._audit(action, result, status=status, backups=backups,
-                    extras=self._audit_extras(verify_note, token_id,
-                                              confirm_source, intent, observed,
-                                              mismatch))
+                    extras=ok_extras or None)
         result.backups = backups
         return result
 
@@ -972,7 +1099,8 @@ class Guard:
                       confirm_source: str = "",
                       intent: Optional[Dict[str, Any]] = None,
                       observed: Optional[Dict[str, Any]] = None,
-                      mismatch: str = "") -> Optional[Dict[str, Any]]:
+                      mismatch: str = "",
+                      crosscheck: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """动作审计的附加字段。
 
         令牌只落前 12 位：够把"这次执行是哪张令牌放行的"与令牌事件对上，又不至于
@@ -983,6 +1111,11 @@ class Guard:
         （令牌复用免问）/``allowlist``（会话白名单）/``auto``（低风险直接放行）。
         统计侧用它算 token_hit_ratio，否则审计里"批准后"一律记 allow，人工与
         令牌完全不可分。
+
+        ``crosscheck``（P21）：``perception_digest`` + ``crosscheck_agree`` /
+        ``crosscheck_reason`` / ``crosscheck_base_risk`` / ``crosscheck_raised``，
+        有敏感区文本结论时再加 ``zone_word_matched`` / ``zone_word_hits``。全部只
+        含状态与计数，不含界面原文。
         """
         extras: Dict[str, Any] = {}
         if verify_note:
@@ -1000,6 +1133,10 @@ class Guard:
             extras["observed"] = observed
         if mismatch:
             extras["mismatch"] = mismatch
+        # P21 交叉校验：没有校验（没接感知）时这一块整体不落，既有用例的审计
+        # 内容因此逐字不变。
+        if crosscheck:
+            extras.update(crosscheck)
         return extras or None
 
     # ---------- 会话白名单自动登记 ----------
@@ -1026,6 +1163,11 @@ class Guard:
             return ""
         if decision.risk != RiskLevel.MEDIUM:
             return ""
+        # P21：靠画面冲突抬上来的 MEDIUM 不许进白名单。白名单的语义是"这类动作
+        # 我认了"，而抬级依据的恰恰是"这一次画面跟声明对不上"——换个画面就不成立。
+        # 放它进白名单，等于用一次可疑的点击换到后续一批免确认的点击。
+        if (getattr(decision, "crosscheck", None) or {}).get("crosscheck_raised"):
+            return "；该动作因画面交叉校验抬级，不登记会话白名单（每次仍需确认）"
         blocked = self._session_approval_blocker(action, decision, strict)
         if blocked:
             return f"；{blocked}（每次仍需确认）"

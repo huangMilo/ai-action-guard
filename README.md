@@ -144,10 +144,13 @@ guard.execute(action, executor=lambda a: __import__("os").remove(a.primary_path(
 → 路径保护（黑名单 / 敏感配置 / 遍历越界）
 → 通配符/变量展开检查
 → 风险定级（含敏感区域几何抬级）
+→ 画面交叉校验抬级（P21：只在"明确冲突"时抬，未知不动）
 → 会话白名单
 → 风险门禁（HIGH/MEDIUM 需确认，打标动作走严格二次确认）
 → 执行
 ```
+
+交叉校验排在白名单之前：白名单是"同类动作已批准过"的省事通道，而点错目标是**换了对象**，不能用旧批准顶掉。所以抬级过的动作不登记白名单，也不签发确认令牌。
 
 ### 多步计划执行（run_plan）
 
@@ -599,6 +602,51 @@ res.screenshot_from        # "caller" / "perception" / "" —— 审计看得见
 
 UIA 文本补齐率用 `fill_ratio()` 统计，分母只算 **UIA 自己说不出名字**的元素（Name 为空或规范化后短于 2 字符）。把它们混进全部元素里统计，会被一堆本来就有名字的菜单项稀释成一个无意义的数字——`coverage_ratio()` 是那个宽口径，别拿它当验收指标。记事本样本里无名节点只有 3 个，样本量不足以支撑结论，正式数字在 P22 真机靶场给。
 
+#### 交叉校验（P21）：把感知快照接进判定链
+
+P20 只负责"看见"，不理解"该不该拦"。P21 把 `PerceptionSnapshot` 接到 `Guard.execute()` 上：动作声明要点的目标名，与画面同一块矩形里 OCR 读出来的文字比对，**只有明确对不上才抬级**。
+
+```python
+from ai_action_guard.perception import attach_crosscheck
+
+act = build_action(...)            # metadata 带 ui_name / ui_control_type / ui_rect_ltbr
+attach_crosscheck(act, snapshot)   # 结论写进 metadata，交给 Guard 判定链
+res = guard.execute(act, executor=do_click)
+```
+
+抬级规则只有一行表，且**只升不降**：
+
+| 交叉结论 | 含义 | 风险级变化 |
+| --- | --- | --- |
+| `True` | 画面文字与声明一致 | 不变 |
+| `False` | 明确冲突（疑似点错目标） | LOW→MEDIUM、MEDIUM→HIGH、HIGH 不动 |
+| `None` | 无法判定（OCR 不可用 / 目标区无字 / 控件不可判） | 不变 |
+
+`None` 不降级是硬约束：**没有证据不等于证据不成立**。OCR 不可用就放行（维持原级），而不是当成"画面空白所以对不上"。
+
+名称一致性判据里有四条不为好看、只为真机：真机上第一次跑出来 20 个可判定控件里 4 个"冲突"，逐条查下去全是我们自己的判据在冤枉人——
+
+| 真机现象 | 处置 |
+| --- | --- |
+| UIA 读出任取名带 `Control` 后缀（`ButtonControl`），UIA 原生枚举名是 `Button` | `normalize_control_type` 剥尾缀；否则整条链在真机上静默空转——单测全绿，真机全 unknown |
+| 菜单条被 OCR 读成一块：「文 件 （ F 〕 编 辑 旧 格 式 （ 0 查 看 (V)」 | `strip_access_key` 先剥掉「(E)」这类访问键（OCR 基本读不对括号里的字母），再用滑动窗口 `best_local_ratio` 找"这一行里有没有一处像这个名字的片段" |
+| 中文单字误识：「取消」→「取 氵 肖」、「编辑」→「编 辑 旧」 | 短名（2 字）在长度相近、首字相同时退成 `None`（`likely_ocr_misread`）——像读错字，不像点错目标，既不抬级也不担保 |
+| 输入框/文档区的 UIA 名字不是它显示的字（编辑区叫「文本编辑器」，画面里是用户正文） | `WEAK_CONTROL_TYPES = {edit, document}`：这类控件只认正向证据，画面里找不到名字按"看不见"处理，不按"对不上"处理 |
+
+最后一条是这次改动里最要紧的一条：把输入框纳入"冲突就抬级"，等于对**每一次输入操作**都判一次"点错目标"——不是在抓错，是判据用错了对象。
+
+改完真机重测（记事本，20 个可判定控件）：一致 10 / 冲突 1 / 未知 9，冲突项只剩标题栏的系统菜单按钮（`MenuItemControl '系统'`，画面里是图标，OCR 读不到"系统"二字）。这是**已知限制**：图标型控件的名字不可见，会吃一次假阳性确认框；它的代价是一次确认，与漏放一次点错目标的代价不对等，所以按现状保留，并在交接文档第 10 节登记。
+
+接线后的端到端（同一窗口，`Guard.execute`）：
+
+| 场景 | 交叉结论 | 判定结果 |
+| --- | --- | --- |
+| 声明点「启动」，实际就是指「启动」 | `True` `names_match` | `ALLOW`，LOW 不变 |
+| 声明点「格式化磁盘」，实际落在「启动」按钮上 | `False` `names_conflict` | `DENY` 进确认门禁，LOW→MEDIUM，文案写明"疑似点错目标" |
+| OCR 关闭 | `None` `ocr_unavailable` | `ALLOW`，LOW 不变（不误拦） |
+
+抬级后的动作**不签令牌、不进会话白名单**——一旦进了，第二次点同一个错目标就不再拦了。审计只记 `crosscheck_agree` / `crosscheck_base_risk` / `crosscheck_raised` / `crosscheck_reason` 与快照 `digest`，不落界面原文。
+
 ---
 
 ## 五、集成方式
@@ -769,6 +817,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 - P18 挂起待确认（`test_p18_pending.py`）：默认关闭与 sync / lease 模式不挂起（显式注入队列也不生效）、CONFIRM 变 DEFER 且不执行不阻塞不计拒绝、pending 审计行与事件行分列、HIGH 不入队、`resolve` 批准后执行、非真人来源退回、批准失败、拒绝推进、推进时重跑 `evaluate`（挂起期间急停则 `resume_blocked` 并吊销预备令牌）、strict 不跨请求批准、未知 id、TTL 过期、队列满丢最旧、`close()` 与急停清空、`pending_snapshot` 形状、`PendingQueue` 纯单测
 
 - P20 感知层（`test_p20_perception.py`）：全程不碰真实窗口、不起 PowerShell（Win32 取图注入 `FakeNative`、OCR 用假引擎），覆盖 `Rect` 的 `ltbr` 语义与相交/包含/IoU、`encode_png` 编码往返与 CRC、`bgra_to_rgb` 通道切序、`WindowCapturer` 的 TTL 命中/`force` 重采/窗口移动失效/错误计数/`capture_raw` 复用缓存、中英混排 `merge_blocks`、Tesseract TSV 聚合、`Null` 引擎（`available=False` 且 `recognize()` 空、不抛）、`UiaNode` 投影（含 `rect_mode=xywh` 归一）、`texts_agree` 三态、`compute_digest` 稳定性、`to_audit_fields()` **不含界面原文**、`resolve_target` 一致/冲突/未知三分、`perceive` 的 OCR 局部坐标平移与 OCR 失败降级（`ocr_ok=False` + `errors` 记 `ocr_unavailable`，而不是"成功但无文字"）、`fill_ratio` 只把无名元素计入分母、`UiTarsDecider` 无截图时自动补齐/调用方截图优先/截屏异常吞掉并记账/`screenshot_from` 标注来源
+- P21 画面交叉校验（`test_p21_crosscheck.py`）：`agree` 三态归一（字符串 `"false"` 不得被读成一致）、控件类型归一（含真机 `ButtonControl` 尾缀与容器类不判定）、抬级表只升不降、名称一致性（完全一致/包含/冲突/空侧/单字短名/大小写空格归一/长度容差倍数可调）、真机样本（菜单条整块 OCR、行号少字、OCR 读错字退未知、短名不许被长文案抹平、访问键剥离、输入框冲突退未知）、`check_target` 的六种未知成因与点数目标、敏感区三态文案、`attach_crosscheck` 只写结论不写原文、审计汇总口径，以及 Guard 接线端到端（冲突让 LOW 进确认门禁且文案说明原因、一致不打断、未知不误拦、回调优先于 metadata 与回调异常按未知处理、抬到 HIGH 不被白名单放行、**抬到 MEDIUM 时白名单同类也不放行**、抬级动作不登记白名单也不签发令牌）
 
 当前用例总数见上方小节标题旁数字；`reports/b_tolerance_calibration.md` 为真机容差标定报告、`reports/p1_real_mcp_live.md` 为真实 MCP server（filesystem 0.2.0）12 例实盘报告、`reports/p1_delete_live.md` 为删除链路（自建真实 server）9 例三组实盘报告 + 删除后校验假删除对照（均正式留档，`temp/` 下同名文件属一次性本地产物）。
 
@@ -807,11 +856,12 @@ ai-action-guard/
 │   │   ├── llm.py          #   llama.cpp / OpenAI 兼容 HTTP 客户端
 │   │   ├── ui_tars.py      #   真实 UI-TARS 决策器（截图+快照 -> Action）
 │   │   └── mcp_stdio.py    #   MCP stdio JSON-RPC 2.0 客户端
-│   ├── perception/         # 视觉感知层（P20）
+│   ├── perception/         # 视觉感知层（P20 / P21）
 │   │   ├── __init__.py     #   包导出 + capture_window / make_screenshot_provider
 │   │   ├── capture.py      #   窗口级截屏（PrintWindow → BitBlt）+ PNG 编码 + TTL 缓存
 │   │   ├── ocr.py          #   Windows 内置 OCR（PowerShell 桥）/ Tesseract 兜底
 │   │   ├── snapshot.py     #   PerceptionSnapshot（截屏+OCR+UIA 投影 / digest / 交叉校验）
+│   │   ├── crosscheck.py   #   交叉校验（声明名 vs 画面文字 → 三态 → 风险级抬升）
 │   │   └── windows_ocr_worker.ps1  #   Windows.Media.Ocr 行协议桥接进程
 │   └── guard.py            # Guard 主入口
 ├── examples/
@@ -860,6 +910,7 @@ ai-action-guard/
 │   │   test_p18_pending.py       # P18 挂起待确认（DEFER / 人工推进 / 队列边界）
 │   │   test_p19_audit_chain.py   # P19 哈希链审计 + 独立见证 + 事实回填
 │   │   test_p20_perception.py    # P20 感知层（截屏 / PNG / OCR / 快照 / 决策接线，全假件）
+│   │   test_p21_crosscheck.py    # P21 交叉校验（三态判据 / 真机样本 / 抬级 / Guard 接线，全假件）
 │   │   test_b3_uia_exe.py        # B3 build_action 写入 ui_exe 与作用域分叉
 │   │   test_plan_exec.py         # 多步 plan 执行控制流
 │   │   test_mcp_map.py           # P1 MCP 工具语义映射与存在性探测
