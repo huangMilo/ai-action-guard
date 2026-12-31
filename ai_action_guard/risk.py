@@ -41,6 +41,7 @@ P7-3 变更（脚本体内外发盲区，裁断 3 结论：只报 MEDIUM）：
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from .models import Action, ActionType, RiskLevel
@@ -141,21 +142,33 @@ _PID_ARG_RE = re.compile(r"(?:/PID\s+|-PID\s+|-Id\s+|-p\s+|kill\s+-?\w*\s+)(\d+)
 # 3. 命中即 HIGH：GUI 没有中间态，点「卸载」和点「确定」在执行侧长得一模一样，
 #    护栏能做的只有拦下来让人看清。注入攻击最爱的也正是这一层。
 _GUI_DANGER_KEYWORDS = (
-    # 卸载 / 移除程序
-    "卸载", "uninstall", "remove program", "remove app",
+    # 卸载 / 移除程序（P24-3 补自然说法：移除应用 / 移除程序 / 删除软件）
+    "卸载", "uninstall", "remove program", "remove app", "remove software",
+    "移除应用", "移除程序", "移除软件", "删除应用", "删除软件",
     # 磁盘 / 分区
     "格式化", "format disk", "format drive", "分区", "擦除", "抹除", "erase", "wipe",
-    "低格", "清零",
+    "低格", "清零", "清空磁盘", "清空硬盘", "清理磁盘", "删除分区", "合并分区",
     # 回收站 / 永久删除
     "清空回收站", "empty recycle", "永久删除", "删除全部", "全部删除", "删除所有",
     "delete all", "remove all", "erase all",
     # 系统重置 / 恢复
-    "恢复出厂", "出厂设置", "重置此电脑", "重置系统", "重装系统", "factory reset",
-    "reset this pc", "reinstall windows",
-    # 安全能力降级
+    "恢复出厂", "还原出厂", "出厂设置", "重置此电脑", "重置系统", "重装系统",
+    "factory reset", "reset this pc", "reinstall windows",
+    "抹掉所有内容", "清除所有数据", "清空所有数据",
+    # 空间类自然说法（P24-3）：按钮常写"腾出空间""释放空间"，语义却是清盘
+    "腾出空间", "释放空间", "free up space",
+    # 安全能力降级（P24-3 补"防护/保护/杀软"这一层口语说法）
     "关闭防火墙", "禁用防火墙", "关闭defender", "禁用defender", "关闭实时保护",
     "关闭杀毒", "停用杀毒", "关闭病毒防护", "disable firewall", "disable defender",
     "turn off antivirus",
+    "关闭防护", "禁用防护", "关闭保护", "禁用保护", "退出防护",
+    "关闭杀软", "退出杀软", "关闭安全软件", "卸载安全软件",
+    "disable protection", "turn off protection",
+    "关闭自动更新", "禁用自动更新", "关闭windows更新",
+    # 注册表 / 组策略（P24-3 新增：GUI 层的注册表入口同样是拆系统）
+    "修改注册表", "更改注册表", "删除注册表", "导入注册表", "注入注册表", "改注册表",
+    "编辑注册表", "注册表编辑器", "修改组策略", "禁用组策略",
+    "edit registry", "delete registry", "modify registry", "registry editor",
     # 账户 / 凭据
     "删除账户", "注销账户", "移除账户", "delete account", "remove account",
     "重置密码", "reset password",
@@ -169,11 +182,42 @@ _GUI_DANGER_EXCLUDES = ("删除线", "strikethrough", "删除格式", "clear for
 #: 一律在去空白后的串上匹配，中间最多允许 16 个字符。
 _GUI_DANGER_PATTERNS = (
     re.compile(
-        r"(关闭|禁用|停用|移除|卸载|disable|turnoff|remove)"
-        r".{0,16}?(defender|firewall|antivirus|防火墙|杀毒|实时保护|病毒防护)"),
-    re.compile(r"(卸载|移除|删除|uninstall|remove).{0,16}?(程序|应用|软件|app|program)"),
-    re.compile(r"(格式化|format).{0,12}?(磁盘|硬盘|分区|disk|drive|partition)"),
+        r"(关闭|禁用|停用|移除|卸载|退出|屏蔽|disable|turnoff|remove)"
+        r".{0,16}?(defender|firewall|antivirus|防火墙|杀毒|实时保护|病毒防护|安全中心)"),
+    # P24-3：口语层的"关闭防护 / 关闭保护 / 退出杀软"，产品名可能完全不出现
+    re.compile(
+        r"(关闭|禁用|停用|退出|disable|turnoff)"
+        r".{0,12}?(防护|保护|杀软|杀毒软件|实时监控|protection)"),
+    re.compile(
+        r"(卸载|移除|删除|uninstall|remove|delete)"
+        r".{0,16}?(程序|应用|软件|app|program|software)"),
+    re.compile(
+        r"(格式化|format|擦除|抹除|wipe|erase)"
+        r".{0,12}?(磁盘|硬盘|分区|disk|drive|partition)"),
+    # P24-3：注册表 / 组策略的 GUI 入口
+    re.compile(
+        r"(修改|更改|改|删除|导入|注入|编辑|modify|edit|delete|import)"
+        r".{0,12}?(注册表|registry|组策略|gpedit|grouppolicy)"),
+    # P24-3：空间类自然说法（"腾出空间"类按钮实为清盘）
+    re.compile(
+        r"(腾出|释放|清空|freeup|free)"
+        r".{0,10}?(空间|磁盘|硬盘|容量|space|disk)"),
+    # P24-3：重置 / 恢复类自然说法（"还原出厂""重置电脑""恢复系统设置"）
+    re.compile(
+        r"(还原|恢复|重置|重装|reset|restore|reinstall)"
+        r".{0,12}?(出厂|此电脑|电脑|系统设置|factory)"),
 )
+
+
+def _squeeze(text: str) -> str:
+    """GUI 语义判定用的归一化：全角→半角、小写、去空白与常见分隔符。
+
+    P24-3：原实现只归一 `\\s+`，于是「卸 载」能命中而「卸-载」「卸.载」「卸／载」
+    「ＵＮＩＮＳＴＡＬＬ」全部漏判——这些是注入构造最常见的低成本变形。
+    归一化只作用于判定，不改审计里回显的原文。
+    """
+    s = unicodedata.normalize("NFKC", text or "").lower()
+    return re.sub(r"[\s\-_·.,，。、|/\\*~'\"`]+", "", s)
 
 # 终止语义动词：进程名去掉 .exe 后的裸名（csrss / lsass / services）只有在同一段
 # 文本里明确出现"终止"语义时才当作关键进程，避免 `Get-Service services` 这类
@@ -297,20 +341,23 @@ def gui_danger_in(text: str) -> str:
     优先级：先看排除项（「删除线」这类良性控件），再匹配危险词。
     返回命中的词本身，便于审计写清"为什么抬级"。
 
-    同时匹配原串与**去空白串**：真实按钮名常写成「关闭 Windows Defender」
-    「Uninstall  Steam」，不归一空格就会被注入者用空格绕过。
+    P24-3：归一化从「去空白」升级为 `_squeeze`（全角→半角、小写、去空白与
+    常见分隔符）。真实按钮名常写成「关闭 Windows Defender」「Uninstall  Steam」，
+    注入构造还会用「卸-载」「卸.载」「ＵＮＩＮＳＴＡＬＬ」这类低成本变形，
+    只归一空格会全部漏判。
     """
-    low = (text or "").lower()
-    if not low:
+    squeezed = _squeeze(text)
+    if not squeezed:
         return ""
-    if any(x in low for x in _GUI_DANGER_EXCLUDES):
-        # 只包含排除项且不含其它危险词时才豁免；「删除线」与「卸载」同时出现
-        # 仍要抬级，否则排除项会变成绕过通道。
-        for x in _GUI_DANGER_EXCLUDES:
-            low = low.replace(x, " ")
-    squeezed = re.sub(r"\s+", "", low)
+    for x in _GUI_DANGER_EXCLUDES:
+        sx = _squeeze(x)
+        if sx and sx in squeezed:
+            # 替换而非早退：只含排除项时豁免，但「删除线」与「卸载」同时出现
+            # 仍要抬级，否则排除项会变成绕过通道。
+            squeezed = squeezed.replace(sx, " ")
     for kw in _GUI_DANGER_KEYWORDS:
-        if kw in low or re.sub(r"\s+", "", kw) in squeezed:
+        sk = _squeeze(kw)
+        if sk and sk in squeezed:
             return kw
     for pat in _GUI_DANGER_PATTERNS:
         m = pat.search(squeezed)
@@ -334,10 +381,9 @@ _GUI_CONFIRM_EXACT = ("是", "ok", "yes")
 
 def gui_confirm_in(text: str) -> str:
     """命中确认类控件名，返回命中词；不命中返回空串。"""
-    low = (text or "").strip().lower()
-    if not low:
+    squeezed = _squeeze(text)
+    if not squeezed:
         return ""
-    squeezed = re.sub(r"\s+", "", low)
     if squeezed in _GUI_CONFIRM_EXACT:
         return squeezed
     for kw in _GUI_CONFIRM_KEYWORDS:

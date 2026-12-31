@@ -28,6 +28,7 @@ from .audit import AuditLogger
 from .audit_witness import DEFAULT_EVERY, AuditWitness, FileWitnessSink
 from .backup import BackupManager
 from .breaker import Breaker
+from .chain_risk import ChainMonitor
 from .confirm import HIGH_ORIGINS, ConfirmGate, SessionAllowlist
 from .models import Action, ActionType, Decision, GuardDecision, GuardResult, RiskLevel
 from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
@@ -68,6 +69,10 @@ Executor = Callable[[Action], object]
 # 在底层硬拦会把整个仓库打残。要守的是「生产集成不绕过」，不是「禁止直调」。
 _EXEC_CONTEXT = threading.local()
 _DIRECT_EXECUTIONS: List[Dict[str, Any]] = []
+
+#: 风险级排序（P24-3 链检测抬级用）。RiskLevel 是 str 枚举，直接比较字符串
+#: 会得到 "high" < "low" 这种反直觉结果，一律走这张表。
+_RISK_RANK = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2}
 
 
 def guard_executing() -> bool:
@@ -214,6 +219,7 @@ class Guard:
         audit_witness: Any = None,
         witness_every: int = DEFAULT_EVERY,
         crosschecker: Optional[Callable[[Action], Any]] = None,
+        chain_monitor: Any = True,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -260,6 +266,16 @@ class Guard:
         # 回调抛异常一律按"未知"处理而不是按"冲突"——校验器自身故障不该变成
         # 全量拦截。
         self.crosschecker = crosschecker
+        # P24-3 多步链检测：默认开启。P23 只判单步，看不到"单步都轻、连起来是
+        # 批量清盘"这一层；此处按会话窗口统计**已执行**动作的类别序列，命中危险
+        # 组合即抬级（只抬不降）。传 None/False 关闭，传 ChainMonitor 实例可
+        # 自定义窗口与阈值。
+        if chain_monitor is None or chain_monitor is False:
+            self.chain: Optional[ChainMonitor] = None
+        elif chain_monitor is True:
+            self.chain = ChainMonitor()
+        else:
+            self.chain = chain_monitor
         # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
         # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
         # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
@@ -593,9 +609,22 @@ class Guard:
         #    位置有讲究：放在白名单之前是必须的，抬到 HIGH 的动作不能再凭中危
         #    白名单复用放行；放在路径/通配之后是因为那两类已经是硬拒，抬级没有
         #    意义，只会污染拒绝文案。
+        # 3.5 P24-3 多步链：单步都轻、连起来危险时抬级。
+        #     位置在交叉校验之前、白名单之前：链风险来自**会话累积**，不是这一次
+        #     动作的身份，旧的白名单批准覆盖不了它（下面 raised 会一并跳过白名单）。
+        #     只抬不降——up 低于当前风险时直接忽略，链检测永不用于放行。
+        chain_raised = False
+        chain_note = ""
+        if self.chain is not None:
+            up, why = self.chain.assess(action, risk)
+            if up is not None and _RISK_RANK.get(up, 0) > _RISK_RANK.get(risk, 0):
+                risk = up
+                chain_raised = True
+                chain_note = f"；多步链抬级: {why}"
+
         base_risk = risk
         risk, cross = self._apply_crosscheck(action, risk)
-        cross_tail = self._cross_note(base_risk, risk, cross)
+        cross_tail = self._cross_note(base_risk, risk, cross) + chain_note
 
         # 4. 会话白名单
         #    HIGH 只认显式配置：自动登记的 approved 身份键不含风险维度，若同名元素
@@ -603,7 +632,7 @@ class Guard:
         #    P21：抬级动作整体跳过白名单。白名单记的是"这类动作我认了"，而抬级
         #    依据是"这一次画面跟声明对不上"——画面变了，旧批准就失效。同一 ident
         #    在上一帧一致时被批准过，不代表这一帧落点还是那个对象。
-        raised = bool(cross.get("crosscheck_raised"))
+        raised = bool(cross.get("crosscheck_raised")) or chain_raised
         origins = HIGH_ORIGINS if risk == RiskLevel.HIGH else None
         ident = action_identity(action)
         if not raised and ident and self.allowlist.match("action", ident, origins):
@@ -1049,6 +1078,11 @@ class Guard:
                 self.breaker.record_failure(key)
             else:
                 self.breaker.record_success(key)
+                # P24-3：只有真正执行成功的动作才计入链状态。被拒的、失败的、
+                # 假成功的都不算"累积"——否则一条全被拦下的链也能把后面的正常
+                # 动作抬级，护栏会因此越拦越紧直到把正常任务也卡死。
+                if self.chain is not None:
+                    self.chain.record(action, decision.risk, key)
             result.executed = True
             status = "ok"
         else:
