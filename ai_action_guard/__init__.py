@@ -34,6 +34,7 @@ from .killswitch import (DEFAULT_HOTKEYS, KillSwitch, install_default,
 from .paths import (LINUX_BLACKLIST, WINDOWS_BLACKLIST, check_traversal,
                     is_blacklisted, is_sensitive, normalize_path)
 from .risk import decide_risk, risk_name
+from .target_bind import BIND_RESULT_KEY, BIND_TYPES, bind_target, describe_binding
 from .token import (ConfirmToken, TokenPolicy, TokenStore, approval_blockers,
                     normalize_command, scope_identity, target_fingerprint,
                     token_eligible)
@@ -61,6 +62,7 @@ __all__ = [
     "WINDOWS_BLACKLIST", "LINUX_BLACKLIST", "check_traversal",
     "is_blacklisted", "is_sensitive", "normalize_path",
     "decide_risk", "risk_name", "describe_expansion", "expand_pattern",
+    "BIND_RESULT_KEY", "BIND_TYPES", "bind_target", "describe_binding",
     "ConfirmToken", "TokenPolicy", "TokenStore", "approval_blockers",
     "normalize_command", "scope_identity", "target_fingerprint", "token_eligible",
     "PendingEntry", "PendingQueue",

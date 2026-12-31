@@ -35,6 +35,7 @@ from .paths import check_traversal, has_traversal, is_blacklisted, is_sensitive
 from .perception.crosscheck import CROSSCHECK_KEY, apply_crosscheck
 from .pending import PendingQueue
 from .risk import decide_risk, risk_name, security_downgrade_in, script_exfil_detail
+from .target_bind import bind_target, describe_binding
 from .token import TokenPolicy, TokenStore, approval_blockers
 from .wildcard import expand_pattern, has_wildcard_or_var
 
@@ -220,6 +221,7 @@ class Guard:
         witness_every: int = DEFAULT_EVERY,
         crosschecker: Optional[Callable[[Action], Any]] = None,
         chain_monitor: Any = True,
+        target_bind: bool = True,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -276,6 +278,11 @@ class Guard:
             self.chain = ChainMonitor()
         else:
             self.chain = chain_monitor
+        # P24-4 目标绑定：默认开启。P21 只校验「画面上的字与控件名一致」，不校验
+        # 「要动的到底是不是那个对象」——同目录下 old.log 与 keep.log 名字都对得上时
+        # 三层判据全绿、动作照样错。这里把「指令点名的对象」与「动作声明的目标」对齐，
+        # 只看能确定性判定的部分：判不了记 unknown 放行，不拿猜测当拦截理由。
+        self.target_bind = bool(target_bind)
         # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
         # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
         # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
@@ -562,6 +569,40 @@ class Guard:
                         return GuardDecision(Decision.DENY, RiskLevel.HIGH,
                                              f"路径越界: {p} 解析为 {final}，超出允许根目录")
 
+        # 1.9 P24-4 目标对象绑定：上面的判据回答的都是「这个动作危不危险」，没有
+        #     一条回答「要动的到底是不是那个对象」。同一目录下 old.log 与 keep.log
+        #     名字都像日志、画面也对得上，落点却是另一个——黑名单、定级、画面校验
+        #     全绿，动作照样错。
+        #     位置有两处讲究：
+        #     - 在通配检查之前：`del /q *.log` 却多带一个 keep.docx，通配分支会先
+        #       return 一张「合计影响 3 个文件」的确认卡，人未必看得出多了一个——
+        #       而这里能直接判出 keep.docx 从未被点名。两种处置都不执行，安全性不降。
+        #     - 在交叉校验之前：它会把覆盖/移动类抬到 HIGH，而交叉校验的抬级文案要
+        #       写「由 X 抬到 Y」，先让它定完风险级，两句话才都是真的。
+        bind: Dict[str, Any] = {}
+        bind_raised = False
+        bind_note = ""
+        if self.target_bind:
+            bind = bind_target(action)
+            if bind.get("state") == "conflict":
+                detail = describe_binding(bind)
+                if action.type == ActionType.FILE_DELETE:
+                    # 删除类直接退回，不走「让人点确认」：确认卡上写的仍是模型自报
+                    # 的那个目标，人看到的是「删除 keep.log」这种措辞，点下去执行的
+                    # 就是错的对象。对象都可能错了，正确处置是让上层重新表达目标。
+                    # 交叉校验结论照取一份留证：审计里要能看出当时画面也/也没对上。
+                    _, cross_now = self._apply_crosscheck(action, risk)
+                    return GuardDecision(
+                        Decision.DEFER, risk,
+                        f"目标绑定冲突，不执行并退回重规划: {detail}",
+                        crosscheck=cross_now, target_bind=bind)
+                # 覆盖 / 移动：目标可能只是写得糙（相对名、省略目的端），抬到 HIGH
+                # 让人对着具体路径定夺，比直接退回更能把任务推进下去。
+                if _RISK_RANK.get(risk, 0) < _RISK_RANK[RiskLevel.HIGH]:
+                    risk = RiskLevel.HIGH
+                bind_raised = True
+                bind_note = f"；目标绑定冲突: {detail}"
+
         # 2. 通配符 / 变量穿透防护
         #    原实现遍历到第一条通配路径就 return，多路径动作的其余目标既不计数也不
         #    展示（"多路径只统计首个"）。改为先聚合全部通配模式，再一次性给出
@@ -623,8 +664,9 @@ class Guard:
                 chain_note = f"；多步链抬级: {why}"
 
         base_risk = risk
+
         risk, cross = self._apply_crosscheck(action, risk)
-        cross_tail = self._cross_note(base_risk, risk, cross) + chain_note
+        cross_tail = self._cross_note(base_risk, risk, cross) + bind_note + chain_note
 
         # 4. 会话白名单
         #    HIGH 只认显式配置：自动登记的 approved 身份键不含风险维度，若同名元素
@@ -632,23 +674,23 @@ class Guard:
         #    P21：抬级动作整体跳过白名单。白名单记的是"这类动作我认了"，而抬级
         #    依据是"这一次画面跟声明对不上"——画面变了，旧批准就失效。同一 ident
         #    在上一帧一致时被批准过，不代表这一帧落点还是那个对象。
-        raised = bool(cross.get("crosscheck_raised")) or chain_raised
+        raised = bool(cross.get("crosscheck_raised")) or chain_raised or bind_raised
         origins = HIGH_ORIGINS if risk == RiskLevel.HIGH else None
         ident = action_identity(action)
         if not raised and ident and self.allowlist.match("action", ident, origins):
             return GuardDecision(
                 Decision.ALLOW, risk,
                 f"命中会话白名单（本会话已批准的同类动作: {ident}）{cross_tail}",
-                crosscheck=cross)
+                crosscheck=cross, target_bind=bind)
         if not raised and self.allowlist.matches_action(action, risk.value, origins):
             return GuardDecision(Decision.ALLOW, risk,
-                                 f"命中会话白名单{cross_tail}", crosscheck=cross)
+                                 f"命中会话白名单{cross_tail}", crosscheck=cross, target_bind=bind)
 
         # 5. 风险门禁
         if risk == RiskLevel.HIGH:
             return GuardDecision(Decision.CONFIRM, risk,
                                  f"{risk_name(risk)}操作，必须人工确认（未确认不执行）{cross_tail}",
-                                 crosscheck=cross)
+                                 crosscheck=cross, target_bind=bind)
         if risk == RiskLevel.MEDIUM:
             # P7-3：脚本体内 HTTP 外发是静态扫描结论（有假阳性），只到 MEDIUM，
             # 但必须在确认文案里说清"为什么算外发"，否则用户看到 python upload.py
@@ -657,9 +699,9 @@ class Guard:
             tail = f"（{detail}）" if detail else ""
             return GuardDecision(Decision.CONFIRM, risk,
                                  f"{risk_name(risk)}操作，提示影响并要求确认{tail}{cross_tail}",
-                                 crosscheck=cross)
+                                 crosscheck=cross, target_bind=bind)
         return GuardDecision(Decision.ALLOW, risk,
-                             f"低风险操作，直接放行{cross_tail}", crosscheck=cross)
+                             f"低风险操作，直接放行{cross_tail}", crosscheck=cross, target_bind=bind)
 
     # ---------- 交叉校验（P21） ----------
 
@@ -942,6 +984,16 @@ class Guard:
         # 放行来源：落审计后统计侧才能区分"人工批准"与"令牌复用"，进而算
         # token_hit_ratio（免问率）。空串表示这次没走到放行。
         confirm_source = ""
+        if decision.decision == Decision.DEFER:
+            # P24-4 判定层直接退回（目标绑定冲突）。与 P18 的 DEFER 来源不同：
+            # P18 那条是「已入队等人推进」，这条是「根本没进队列，让上层重新表达
+            # 目标」。不计熔断、不进 pending——DEFER 的定义就是既没执行也没被拒，
+            # 上层把目标改对后应当立刻能走通；改不对的会继续 DEFER，证据留在审计里。
+            result = GuardDecision_to_result(decision)
+            extras = self._decision_extras(decision)
+            self._audit(action, result, status="deferred_target_bind",
+                        extras=extras or None)
+            return result
         if decision.decision == Decision.ALLOW:
             approved = True
             confirm_source = "allowlist" if "会话白名单" in decision.reason else "auto"
@@ -1017,6 +1069,7 @@ class Guard:
             # 是 P21 是否有用的直接证据，漏掉这条链就看不出抬级有没有拦住人。
             blocked_extras = self._audit_extras(
                 None, "", "", crosscheck=getattr(decision, "crosscheck", None)) or {}
+            blocked_extras.update(self._decision_extras(decision))
             if second_confirm:
                 blocked_extras["second_confirm"] = True
             self._audit(action, result, status="blocked",
@@ -1093,6 +1146,7 @@ class Guard:
                                        confirm_source, intent, observed,
                                        mismatch,
                                        crosscheck=getattr(decision, "crosscheck", None)) or {}
+        ok_extras.update(self._decision_extras(decision))
         if second_confirm:
             ok_extras["second_confirm"] = True
         self._audit(action, result, status=status, backups=backups,
@@ -1177,6 +1231,28 @@ class Guard:
                 and total > 0 and present == 0):
             return f"声称已写入，但 {total} 个目标全部不存在"
         return ""
+
+    @staticmethod
+    def _decision_extras(decision: GuardDecision) -> Dict[str, Any]:
+        """把判定附带的结论铺平成审计字段。
+
+        逐项铺开而不是塞一整个字典：审计是给人 grep 的，嵌一层就只能写脚本读。
+        目标清单截到 5 条——审计要的是「当时判成了什么」，完整清单本来就在
+        ``paths`` 字段里。
+        """
+        extras: Dict[str, Any] = {}
+        tb = getattr(decision, "target_bind", None) or {}
+        # skip 不落审计：动作类型根本不在试点范围（GUI / shell），写个 "skip" 只会
+        # 让每条 GUI 记录都多一个恒为 skip 的字段，统计时还得再过滤一遍。
+        if tb.get("state") and tb["state"] != "skip":
+            extras["target_bind"] = tb["state"]
+            if tb.get("source"):
+                extras["target_bind_source"] = tb["source"]
+            if tb.get("unbound"):
+                extras["target_bind_unbound"] = list(tb["unbound"])[:5]
+            if tb.get("phantom"):
+                extras["target_bind_phantom"] = list(tb["phantom"])[:5]
+        return extras
 
     @staticmethod
     def _audit_extras(verify_note: Optional[str],

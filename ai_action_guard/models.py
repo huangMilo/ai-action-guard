@@ -76,6 +76,11 @@ class GuardDecision:
     wildcard_samples: List[str] = field(default_factory=list)
     #: P21 交叉校验结论（审计字段字典）。空字典表示这条动作没做画面校验。
     crosscheck: Dict[str, Any] = field(default_factory=dict)
+    #: P24-4 目标绑定结论。空字典表示这一层没参与（类型不在试点范围 / 已关闭）。
+    #: 与 crosscheck 分开存而不是合并：前者问「画面对不对得上」，后者问「要动的
+    #: 是不是那个对象」，两条判据的判据源、状态取值、处置动作都不同，混在一个
+    #: 字典里统计侧就再也拆不开了。
+    target_bind: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
