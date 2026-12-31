@@ -7,6 +7,12 @@
 #   {"cmd":"quit"}                       -> {"ok":true} and exit
 
 $ErrorActionPreference = "Stop"
+# P22 live-acceptance fix: OutputEncoding alone is not enough. In Windows
+# PowerShell 5.1, [Console]::In decodes stdin with the OEM code page (GBK on
+# zh-CN), while the protocol side writes UTF-8 lines. Any non-ASCII path (e.g.
+# D:\Chinese-named-dir\...) gets mangled and Test-Path reports file-not-found.
+# Measured: ASCII temp dir works, Chinese temp dir always fails.
+try { [Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 

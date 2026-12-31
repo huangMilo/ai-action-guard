@@ -10,6 +10,7 @@ OCR 用假引擎。真实链路的真机验证在 P22 做，这里只锁逻辑�
 import struct
 import time
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +25,7 @@ from ai_action_guard.perception import (BaseOcrEngine, CaptureError,
                                         merge_blocks, normalize_text,
                                         parse_tesseract_tsv, perceive,
                                         png_size, texts_agree)
+from ai_action_guard.perception.ocr import DEFAULT_WORKER
 from ai_action_guard.uia import ElementRef, Snapshot
 
 
@@ -683,3 +685,21 @@ def test_make_screenshot_provider_端到端接进decider():
     res = decider.decide("点保存", _uia_snapshot())
     assert res.screenshot_from == "perception"
     assert client.images == [b"png-bytes"]
+
+
+# ------------------------------------------- worker 脚本契约（P22 真机验收补）
+# 背景：P22 真机验收在 D:\projects\... 这种非 ASCII 临时目录下跑 OCR，稳定复现
+# ``file-not-found``——Windows PowerShell 5.1 的 [Console]::In 按 OEM 码页
+# （简中系统 GBK）解码 stdin，与协议侧 UTF-8 写入不一致，中文路径被解成乱码。
+# 这两条测试锁住"脚本必须显式设 stdin 编码"和"脚本必须保持纯 ASCII"。
+
+def test_ocr_worker_脚本保持纯ASCII():
+    raw = Path(DEFAULT_WORKER).read_bytes()
+    bad = [b for b in raw if b > 127]
+    assert not bad, f"worker 脚本含 {len(bad)} 个非 ASCII 字节，PS 5.1 无 BOM 读会乱码"
+
+
+def test_ocr_worker_显式设置stdin与stdout编码():
+    text = Path(DEFAULT_WORKER).read_text(encoding="utf-8")
+    assert "[Console]::InputEncoding" in text, "缺 stdin 编码设置，非 ASCII 路径会 file-not-found"
+    assert "[Console]::OutputEncoding" in text
