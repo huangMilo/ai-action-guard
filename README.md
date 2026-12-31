@@ -683,7 +683,7 @@ P22 把范围扩到三个窗口后，假阳性是 5/89 = 5.6%。逐例打印块�
 | P21 交叉校验真实分布 | 可判定 89 → 一致 32 / 冲突 5 / 无法判定 52（58%）；5 例冲突已由 L1 收敛归零（下节「交叉校验（P21）」） |
 | P1 删除链（系统回收站执行器） | 通过，零越界残留（`temp\`、仓库根、`D:\Windows` 均无多余文件） |
 | P2 无人值守切分 | S 组脚本化决策 3 段 6 步 `done`；M 组真实 7B 1/6 `no_progress`（与历史一致） |
-| 全量回归 | 1712 passed / 2 skipped（收集 1714，在可删除的普通 PowerShell 环境跑绿；L3 新增 2 例后预期 1714 passed / 2 skipped） |
+| 全量回归 | 1714 passed / 2 skipped（收集 1716，单次全量跑完，failed=0 / errors=0，48.70s） |
 
 两个此前只能靠估的真值指标：
 
@@ -961,7 +961,7 @@ result = guard.execute(action, executor=lambda a: mcp.call_tool("write_file", ar
 
 ## 七、测试
 
-`tests/` 覆盖（`pytest --collect-only` 计数 **1716** 个用例，其中 2 例按平台跳过；最近一次**跑完全部的**全量执行为 **1712 passed / 2 skipped / 0 failed**（收集 1714），发生在可删除的普通 PowerShell 环境——受限沙箱里 `test_p23_injection.py` 与删除链用例会被拦在删除步骤，那种结果只能叫子集，不能叫全量。L3 之后新增 2 例（PNG 档位等价、默认快档），全量待在该环境复跑，预期 **1714 passed / 2 skipped**）：
+`tests/` 覆盖（`pytest --collect-only` 计数 **1716** 个用例，其中 2 例按平台跳过；最近一次全量执行为 **1714 passed / 2 skipped / 0 failed**（收集 1716，单次跑完 48.70s）。**沙箱环境同样可以跑全量**，前提是 `--basetemp` 指向系统临时目录下的唯一未存在目录、且不要重定向 `TEMP`/`TMP`——否则 `test_backup.py` 的 `copy2` 会因临时文件被清理而报 `WinError 3`，那种结果才是只算子集）：
 
 - 系统回收站执行器（`test_recycle_bin.py`）：真实文件/目录进 Windows 回收站、特殊字符文件名不注入 PowerShell、不存在/空路径/盘符根目录/系统路径/非 Windows 拒绝、回 0 但目标仍在判 `not_disappeared`、超时与报错如实上报、回收站取证正负双向对照（未删文件必须 False、同名不同目录不得串案）、`AAG_HIT`/`AAG_MISS` 令牌解析、回收站工具与永久删除同权映射
 
