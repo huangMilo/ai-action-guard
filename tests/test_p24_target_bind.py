@@ -426,16 +426,23 @@ def test_目标绑定模块不依赖执行层():
 
 
 def test_bind_target在evaluate内被调用():
+    # P24-11 把判定主体搬到 ``_evaluate``（对外 ``evaluate`` 只追加窗口基线采集），
+    # 所以判据落点跟着搬；额外锁住外层确实转调，避免「搬走后没人调」。
     tree = ast.parse(_read(os.path.join("ai_action_guard", "guard.py")))
     hit = False
+    outer = False
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "evaluate":
-            for sub in ast.walk(node):
-                if (isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id == "bind_target"):
-                    hit = True
-    assert hit, "evaluate 不再调用 bind_target——目标绑定被静默拆线"
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for sub in ast.walk(node):
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "bind_target" and node.name == "_evaluate"):
+                hit = True
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "_evaluate" and node.name == "evaluate"):
+                outer = True
+    assert hit, "_evaluate 不再调用 bind_target——目标绑定被静默拆线"
+    assert outer, "evaluate 不再转调 _evaluate——判定链被架空"
 
 
 def test_execute保留判定层DEFER出口():

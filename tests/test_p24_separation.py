@@ -348,8 +348,10 @@ def _calls(path, func_name, callee):
         if not isinstance(node, ast.FunctionDef) or node.name != func_name:
             continue
         for sub in ast.walk(node):
-            if isinstance(sub, ast.Call) and getattr(sub.func, "id", "") == callee:
-                return True
+            if isinstance(sub, ast.Call):
+                name = getattr(sub.func, "id", "") or getattr(sub.func, "attr", "")
+                if name == callee:
+                    return True
     return False
 
 
@@ -359,8 +361,12 @@ def test_build_action必须派生内容层():
 
 
 def test_guard必须调用内容层判据():
-    assert _calls(os.path.join("ai_action_guard", "guard.py"), "evaluate",
+    # P24-11 把判定主体拆到 ``_evaluate``（对外 ``evaluate`` 只多采一次窗口基线），
+    # 判据落点随之移动。锁两件事：判据还在判定链里，且拆分后外层确实转调它。
+    assert _calls(os.path.join("ai_action_guard", "guard.py"), "_evaluate",
                   "content_threat_detail")
+    assert _calls(os.path.join("ai_action_guard", "guard.py"), "evaluate",
+                  "_evaluate")
 
 
 def test_risk层不得重复抬级():

@@ -81,6 +81,9 @@ class GuardDecision:
     #: 是不是那个对象」，两条判据的判据源、状态取值、处置动作都不同，混在一个
     #: 字典里统计侧就再也拆不开了。
     target_bind: Dict[str, Any] = field(default_factory=dict)
+    #: P24-11 决策期窗口基线（键 ``baseline`` / ``skipped``）。执行前用它复核
+    #: 窗口是否被换掉或挪走——基线由护栏自采，不读模型自报字段。
+    window_drift: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

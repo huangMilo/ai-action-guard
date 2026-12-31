@@ -46,6 +46,10 @@ from .uia import (ElementRef, RemapResult, Snapshot, SnapshotCache, TtlPolicy,
                   remap_ref, render_table, resolve_decision, verify_ref,
                   WINDOW_LAYER_CONTENT, WINDOW_LAYER_LABEL, window_content,
                   window_layers, window_text)
+from .window_drift import (DRIFT_MODE_IDENTITY, DRIFT_MODE_STRICT, DRIFT_MODES,
+                           brief_facts, compare_drift, describe_drift,
+                         drift_audit_fields, drift_skip_fields, normalize_mode,
+                         probe_window, window_handle)
 from .wildcard import describe_expansion, expand_pattern, has_wildcard_or_var
 from .zones import (Zone, judge_zone_risk, merge_zones, screen_corner_zones,
                     taskbar_zones, window_zones, zone_at, zone_for_rect)
@@ -65,6 +69,9 @@ __all__ = [
     "classify_text", "parse_gui_action", "parse_shell_command",
     "WINDOWS_BLACKLIST", "LINUX_BLACKLIST", "check_traversal",
     "is_blacklisted", "is_sensitive", "normalize_path",
+    "DRIFT_MODE_IDENTITY", "DRIFT_MODE_STRICT", "DRIFT_MODES",
+    "brief_facts", "compare_drift", "describe_drift", "drift_audit_fields",
+    "drift_skip_fields", "normalize_mode", "probe_window", "window_handle",
     "decide_risk", "risk_name", "describe_expansion", "expand_pattern",
     "content_threat_detail", "injection_signal_in", "window_content_threat",
     "CONTENT_THREAT_CONFIRM", "CONTENT_THREAT_INJECTION",

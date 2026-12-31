@@ -37,6 +37,9 @@ from .pending import PendingQueue
 from .risk import (content_threat_detail, decide_risk, risk_name,
                    security_downgrade_in, script_exfil_detail)
 from .target_bind import bind_target, describe_binding
+from .window_drift import (DRIFT_MODE_IDENTITY, brief_facts, compare_drift,
+                           describe_drift, drift_audit_fields, drift_skip_fields,
+                           normalize_mode, probe_window, window_handle)
 from .token import TokenPolicy, TokenStore, approval_blockers
 from .wildcard import expand_pattern, has_wildcard_or_var
 
@@ -224,6 +227,10 @@ class Guard:
         chain_monitor: Any = True,
         target_bind: bool = True,
         content_guard: bool = True,
+        drift_guard: bool = True,
+        drift_mode: str = DRIFT_MODE_IDENTITY,
+        drift_probe: Optional[Callable[[Action], Optional[Dict[str, Any]]]] = None,
+        drift_rect_tolerance: int = 2,
     ):
         self.agent = agent
         self.platform_name = platform_name
@@ -291,6 +298,15 @@ class Guard:
         # 话术、或确认类控件面对的内容写着不可逆动作时抬级。关掉它等于回到「窗口
         # 正文与控件名混在一起判」的旧口径。
         self.content_guard = bool(content_guard)
+        # P24-11 决策到执行的窗口漂移检测（TOCTOU）：默认开启，但**没有窗口句柄
+        # 时自动降级为「未查」**（审计落 ``window_drift_skipped``），不假装查过。
+        # 默认档 ``identity`` 只做三次极廉价的 win32 查询（句柄存活 / 所属进程 /
+        # 窗口矩形）；``strict`` 档额外要求内容摘要一致，需要注入带 ``digest`` 的
+        # 探针（默认探针故意不给 digest——那要么截屏 OCR，要么读模型自报字段）。
+        self.drift_guard = bool(drift_guard)
+        self.drift_mode = normalize_mode(drift_mode)
+        self.drift_probe = drift_probe
+        self.drift_rect_tolerance = max(0, int(drift_rect_tolerance))
         # 「批准后签发短期令牌」：人工批准一次即签发一张绑定会话 / 作用域 /
         # 指纹的令牌，同类动作在 TTL 与次数上限内免于重复确认。默认不启用
         # （token_policy=None → 无令牌库 → 行为与 P16 前逐字一致），由调用方显式
@@ -529,7 +545,19 @@ class Guard:
         return f"{action.type.value}:#{len(paths)}:{digest}"
 
     def evaluate(self, action: Action) -> GuardDecision:
-        """只判定不执行。"""
+        """只判定不执行（对外入口）。
+
+        P24-11：GUI 动作在这一层采集**决策期窗口基线**。基线采集与判定链分开，
+        是因为判定链有十几处提前返回（急停 / 熔断 / 黑名单 / 白名单 / 越界 …），
+        逐个插采集点必然漏一处，而漏掉那处正是「判定走完了却没有基线」的形状。
+        """
+        decision = self._evaluate(action)
+        if self.drift_guard and getattr(action, "type", None) == ActionType.GUI:
+            decision.window_drift = self._drift_baseline(action)
+        return decision
+
+    def _evaluate(self, action: Action) -> GuardDecision:
+        """判定主体（不含窗口基线采集）。"""
         risk = decide_risk(action)
 
         # 0. 急停（最高优先）：人工按下即全停，不看熔断阈值、不看白名单、不看风险级。
@@ -787,6 +815,43 @@ class Guard:
                 f"风险级由 {base} 抬升到 {now}")
 
     # ---------- 执行 ----------
+
+    # ---------- P24-11 窗口漂移（TOCTOU） ----------
+
+    def _drift_facts(self, action: Action) -> Optional[Dict[str, Any]]:
+        """采一次窗口事实。注入的探针优先；探针自身抛异常按「采不到」处理。
+
+        探针故障不该变成放行依据，也不该变成拦截理由——它只让这一层退化成
+        ``probe_unavailable``，由调用方在审计里看见。
+        """
+        probe = self.drift_probe or probe_window
+        try:
+            facts = probe(action)
+        except Exception:  # noqa: BLE001
+            return None
+        return facts if isinstance(facts, dict) else None
+
+    def _drift_baseline(self, action: Action) -> Dict[str, Any]:
+        """决策期基线。采不到时写明原因，让审计能区分「没查」与「查了没漂」。"""
+        if not window_handle(action):
+            return {"baseline": None, "skipped": "no_handle"}
+        facts = self._drift_facts(action)
+        if facts is None:
+            return {"baseline": None, "skipped": "probe_unavailable"}
+        return {"baseline": facts, "skipped": ""}
+
+    def _drift_check(self, action: Action,
+                     decision: GuardDecision) -> Optional[Dict[str, Any]]:
+        """执行前复核。``None`` 表示这一层没参与（关闭 / 非 GUI / 无基线）。"""
+        if not self.drift_guard or action.type != ActionType.GUI:
+            return None
+        state = getattr(decision, "window_drift", None) or {}
+        baseline = state.get("baseline")
+        if not isinstance(baseline, dict):
+            return None
+        after = self._drift_facts(action)
+        return compare_drift(baseline, after, mode=self.drift_mode,
+                             tolerance=self.drift_rect_tolerance)
 
     def _pin_absolute_paths(self, action: Action) -> None:
         """执行链路内把相对路径固定为绝对路径。
@@ -1102,6 +1167,21 @@ class Guard:
                         extras=blocked_extras or None)
             return result
 
+        # P24-11：批准之后、执行之前复核窗口事实。此刻"人已点过确认 / 令牌已
+        # 放行"都已成立，唯一还没验证的就是「要动手的那个窗口还是不是判定时那个」。
+        # 漂移一律 DEFER：不执行（前提已不成立），也不记失败（这不是动作本身的
+        # 错），更不静默照点——静默执行正是注入者要的结果。
+        drift = self._drift_check(action, decision)
+        if drift is not None and drift.get("changed"):
+            deferred = GuardResult(
+                Decision.DEFER, decision.risk,
+                f"{decision.reason}；{describe_drift(drift)}")
+            drift_extras = self._decision_extras(decision) or {}
+            drift_extras.update(drift_audit_fields(drift))
+            self._audit(action, deferred, status="deferred_drift",
+                        extras=drift_extras or None)
+            return deferred
+
         # P19 事实回填（intent）：决策已定、动作还没落地，此刻记下"声称要做什么"。
         # 决策阶段写的 target/paths 是模型说的，不是现场事实——把它和执行后实测的
         # observed 分开存，审计才有对账依据。
@@ -1173,6 +1253,10 @@ class Guard:
                                        mismatch,
                                        crosscheck=getattr(decision, "crosscheck", None)) or {}
         ok_extras.update(self._decision_extras(decision))
+        # P24-11：查过就落账（含「查了没漂」）。只记 changed=True 会让统计看不出
+        # 这一层到底覆盖了多少次执行，覆盖率的缺口就永远看不见。
+        if drift is not None:
+            ok_extras.update(drift_audit_fields(drift))
         if second_confirm:
             ok_extras["second_confirm"] = True
         self._audit(action, result, status=status, backups=backups,
@@ -1278,6 +1362,15 @@ class Guard:
                 extras["target_bind_unbound"] = list(tb["unbound"])[:5]
             if tb.get("phantom"):
                 extras["target_bind_phantom"] = list(tb["phantom"])[:5]
+        # P24-11 决策期窗口基线：落一行短摘要，事后能把「判定时那个窗口」与
+        # 「执行前那个窗口」逐字段对上。skip 只在真的该查却没查时写。
+        wd = getattr(decision, "window_drift", None) or {}
+        base = wd.get("baseline")
+        if isinstance(base, dict):
+            extras["window_drift_baseline"] = brief_facts(base)[:120]
+        skip = str(wd.get("skipped") or "")
+        if skip:
+            extras.update(drift_skip_fields(skip))
         return extras
 
     @staticmethod
