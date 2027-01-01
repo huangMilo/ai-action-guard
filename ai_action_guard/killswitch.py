@@ -63,8 +63,13 @@ def parse_hotkey(hotkey: str) -> Tuple[int, int]:
 class KillSwitch:
     """进程内急停开关 + 可选全局热键。"""
 
-    def __init__(self, hotkey: str = "ctrl+alt+shift+f12", auto_install: bool = False):
+    def __init__(self, hotkey: str = "ctrl+alt+shift+f12", auto_install: bool = False,
+                 on_hotkey=None):
         self.hotkey = hotkey
+        # 可选热键回调：给定时热键触发改为调用它，不再自动 trip。
+        # 用途是让守护进程实现「同一个键按一次急停、再按一次复位」的开关语义；
+        # 默认 None 时行为与接入前逐字一致（按一次即 trip）。
+        self.on_hotkey = on_hotkey
         self._tripped = False
         self._reason = ""
         self._tripped_at: Optional[float] = None
@@ -142,6 +147,12 @@ class KillSwitch:
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY and msg.wParam == hotkey_id:
+                    if self.on_hotkey is not None:
+                        try:
+                            self.on_hotkey()
+                        except Exception:  # noqa: BLE001 - 回调异常不得打死热键线程
+                            self.trip(f"热键 {self.hotkey} 被按下")
+                        continue
                     self.trip(f"热键 {self.hotkey} 被按下")
         finally:
             try:

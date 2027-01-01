@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -212,6 +213,7 @@ class Guard:
         allowlist: Optional[SessionAllowlist] = None,
         breaker: Optional[Breaker] = None,
         kill_switch=None,
+        killswitch_state: Optional[str] = None,
         auto_allow_medium: bool = False,
         max_session_approvals: int = 50,
         verify_delete: bool = True,
@@ -255,6 +257,11 @@ class Guard:
         self.breaker = breaker or Breaker()
         # 急停开关（可选）：一旦触发，所有动作直接 DENY，不看阈值/白名单/风险级
         self.kill_switch = kill_switch
+        # 跨会话急停状态文件（可选）：由 killswitch_daemon 这类独立进程写入，
+        # Guard 只读不写。默认 None → 不读任何文件，行为与接入前逐字一致。
+        self.killswitch_state = killswitch_state
+        # (mtime_ns, size) 缓存：稳态下每步只做一次 stat，不重复解析 JSON
+        self._ks_state_cache: Tuple[Any, bool, str] = (None, False, "")
         # 「一次批准、本会话有效」：MEDIUM 动作人工批准后按动作身份登记进会话
         # 白名单，本会话内同类动作不再重复确认。默认关闭——交互式使用时每次确认
         # 让人看清内容是有价值的，只有无人值守长链路才需要它；由调用方显式开启。
@@ -488,11 +495,65 @@ class Guard:
             pass
 
     def _killswitch_active(self) -> bool:
+        """急停是否成立：进程内开关与跨会话状态文件，任一为真即算成立。"""
         ks = self.kill_switch
         try:
-            return bool(ks is not None and ks.is_tripped())
+            if ks is not None and ks.is_tripped():
+                return True
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        return self._killswitch_file_state()[0]
+
+    def _killswitch_file_state(self) -> Tuple[bool, str]:
+        """读跨会话急停状态文件，返回 ``(是否触发, 原因)``。
+
+        默认 ``killswitch_state=None`` → 直接返回未触发，零 IO。
+
+        失败一律按**未触发**处理（fail-open）：读不到、JSON 坏、字段缺失都算没按。
+        急停是人工兜底机制，不是主防线——让一个损坏的状态文件把整个系统永久
+        DENY 死，是比"少拦一次"更坏的失败方向。
+
+        按 ``(mtime_ns, size)`` 缓存，稳态下每步只做一次 ``stat``。
+        """
+        path = self.killswitch_state
+        if not path:
+            return False, ""
+        try:
+            st = os.stat(path)
+        except OSError:
+            self._ks_state_cache = (None, False, "")
+            return False, ""
+        key = (st.st_mtime_ns, st.st_size)
+        if self._ks_state_cache[0] == key:
+            return self._ks_state_cache[1], self._ks_state_cache[2]
+        tripped = False
+        reason = ""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                tripped = bool(data.get("tripped"))
+                reason = str(data.get("reason") or "")
+        except Exception:  # noqa: BLE001
+            tripped = False
+            reason = ""
+        self._ks_state_cache = (key, tripped, reason)
+        return tripped, reason
+
+    def _killswitch_deny_reason(self) -> Optional[str]:
+        """急停命中时返回拒绝文案；未命中返回 None。"""
+        ks = self.kill_switch
+        try:
+            if ks is not None and ks.is_tripped():
+                return (f"急停已触发: {ks.reason()}"
+                        f"（人工复位前所有动作一律拒绝）")
+        except Exception:  # noqa: BLE001
+            pass
+        tripped, reason = self._killswitch_file_state()
+        if tripped:
+            return (f"跨会话急停已触发: {reason or '守护进程已按下急停'}"
+                    f"（守护进程复位前所有动作一律拒绝）")
+        return None
 
     def _revoke_once(self, reason: str) -> int:
         """按原因一次性吊销全部令牌；同一原因只生效一次（幂等）。"""
@@ -562,10 +623,11 @@ class Guard:
 
         # 0. 急停（最高优先）：人工按下即全停，不看熔断阈值、不看白名单、不看风险级。
         #    只有显式 reset 才恢复，避免"按了急停却因冷却结束自动复活"。
-        if self.kill_switch is not None and self.kill_switch.is_tripped():
-            return GuardDecision(
-                Decision.DENY, risk,
-                f"急停已触发: {self.kill_switch.reason()}（人工复位前所有动作一律拒绝）")
+        #    跨会话急停（killswitch_state 状态文件）走同一顺位——独立守护进程按下
+        #    的急停必须与本进程按下的等效，否则"另开一个进程"就成了绕过路径。
+        ks_reason = self._killswitch_deny_reason()
+        if ks_reason is not None:
+            return GuardDecision(Decision.DENY, risk, ks_reason)
 
         # 1. 熔断（置于判定链最前）：全局熔断优先于单 key 熔断，两者都不再走后续
         #    判定——否则路径保护等前置分支会先返回自己的拒绝原因，agent 看不到

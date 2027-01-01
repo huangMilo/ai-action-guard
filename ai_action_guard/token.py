@@ -64,6 +64,11 @@ TOKEN_FORBIDDEN_FLAGS: Tuple[str, ...] = (
 
 # ---------------------------------------------------------------- 策略
 
+# 会话时间桶的软上限。只用于触发空桶清理，不是硬性限制：真正生效的是
+# consume_window 的时间窗口，过期桶本来就会被裁掉，这里只防字典无界膨胀。
+_SESSION_BUCKET_MAX = 512
+
+
 @dataclass
 class TokenPolicy:
     """令牌策略。默认关闭，P17 灰度时由集成方显式打开。"""
@@ -76,6 +81,7 @@ class TokenPolicy:
     token_store_max: int = 64             # 存量令牌上限，超出按最早过期淘汰
     consume_window: float = 300.0         # 消费速率窗口
     consume_window_max: int = 30          # 窗口内消费上限；<=0 表示不限制
+    consume_session_window_max: int = 30  # 单会话窗口内消费上限；<=0 表示不限制
     drift_tolerance_px: int = 24          # GUI 控件矩形漂移容差
 
     @classmethod
@@ -338,6 +344,9 @@ class TokenStore:
         self._tokens: Dict[str, ConfirmToken] = {}
         self._by_scope: Dict[str, List[str]] = {}
         self._consume_times: Deque[float] = deque()
+        # 按会话的消费时刻（key=session_id）。全局队列仍是总闸，会话桶只回答
+        # "这个会话自己刷得有多密"，用于把会话级过密与整体过密分开处置。
+        self._consume_by_session: Dict[str, Deque[float]] = {}
         self._stats: Dict[str, int] = {
             "issued": 0, "consumed": 0, "revoked": 0, "hits": 0, "misses": 0,
         }
@@ -390,13 +399,37 @@ class TokenStore:
                 "reason": "evicted", "uses": oldest.uses,
             })
 
-    def _record_consume_rate(self, now: float) -> int:
-        """记一次消费并返回窗口内累计次数；达阈值则全量吊销。"""
+    def _record_consume_rate(self, now: float, session_id: str = "") -> Tuple[int, int]:
+        """记一次消费，返回 ``(全局窗口计数, 本会话窗口计数)``。
+
+        两层口径：
+
+        - **全局队列**是总闸，语义与改造前完全一致——达 ``consume_window_max``
+          就 ``revoke_all``，不因会话化而放宽。
+        - **会话队列**只用于判断"某个会话自己刷得太密"。这样单个会话失控时
+          只吊销该会话的令牌，不连带吊销其他会话（改造前是全局桶一刀切）。
+
+        ``session_id`` 为空视为无会话调用，只计全局、不建会话桶，保持旧行为。
+        """
         window = float(self.policy.consume_window)
         self._consume_times.append(now)
         while self._consume_times and now - self._consume_times[0] > window:
             self._consume_times.popleft()
-        return len(self._consume_times)
+        global_count = len(self._consume_times)
+        if not session_id:
+            return global_count, 0
+        bucket = self._consume_by_session.setdefault(session_id, deque())
+        bucket.append(now)
+        while bucket and now - bucket[0] > window:
+            bucket.popleft()
+        if not bucket:
+            self._consume_by_session.pop(session_id, None)
+            return global_count, 0
+        # 长跑场景下会话数会缓慢增长，顺手丢掉已空的时间桶，避免字典无界膨胀
+        if len(self._consume_by_session) > _SESSION_BUCKET_MAX:
+            for sid in [k for k, v in self._consume_by_session.items() if not v]:
+                self._consume_by_session.pop(sid, None)
+        return global_count, len(bucket)
 
     # ---------------- 签发 ----------------
 
@@ -573,11 +606,16 @@ class TokenStore:
             elif tok.uses >= tok.max_uses:
                 self.revoke(tok.token_id, "exhausted")
 
-            # 消费速率：窗口内过密说明 agent 在刷，全量吊销
-            count = self._record_consume_rate(now)
+            # 消费速率：全局总闸优先（语义与改造前一致），其次按会话隔离。
+            # 会话级过密只吊销本会话令牌——改造前是全局桶一刀切，一个会话刷爆
+            # 会把其他会话已批准的动作一起废掉。
+            global_count, session_count = self._record_consume_rate(now, session_id)
             if (self.policy.consume_window_max > 0
-                    and count >= self.policy.consume_window_max):
+                    and global_count >= self.policy.consume_window_max):
                 self.revoke_all("consume_rate_exceeded")
+            elif (self.policy.consume_session_window_max > 0
+                    and session_count >= self.policy.consume_session_window_max):
+                self.revoke_session(session_id, "consume_rate_exceeded_session")
             return True, tok.token_id, reason
 
         self._stats["misses"] += 1
@@ -612,6 +650,24 @@ class TokenStore:
                 count += 1
         return count
 
+    def revoke_session(self, session_id: str, reason: str = "manual") -> int:
+        """只吊销属于某个会话的令牌，返回被吊销数量。
+
+        会话级限流专用：某个会话刷得太密，不该连带废掉其他会话已批准的令牌。
+        ``session_id`` 为空时一律不吊销（空会话不是一个可识别的作用域，
+        若把它当会话处理，等于给"没带会话标识的调用"开一条批量吊销旁路）。
+        """
+        if not session_id:
+            return 0
+        count = 0
+        for tid in list(self._tokens.keys()):
+            tok = self._tokens.get(tid)
+            if tok is None or tok.session_id != session_id:
+                continue
+            if self.revoke(tid, reason):
+                count += 1
+        return count
+
     # ---------------- 查询 ----------------
 
     def get(self, token_id: str) -> Optional[ConfirmToken]:
@@ -629,15 +685,27 @@ class TokenStore:
         out = dict(self._stats)
         out["active"] = len(self.active_tokens())
         out["consume_window_count"] = len(self._consume_times)
+        out["consume_session_buckets"] = len(self._consume_by_session)
         return out
 
-    def consume_rate_count(self) -> int:
-        """当前消费窗口内的次数（只读，顺带清理过期时刻）。"""
+    def consume_rate_count(self, session_id: Optional[str] = None) -> int:
+        """当前消费窗口内的次数（只读，顺带清理过期时刻）。
+
+        不传 ``session_id`` 返回全局计数（与改造前口径一致，既有调用不受影响）；
+        传入则返回该会话自己的窗口计数。
+        """
         now = self._now()
         window = float(self.policy.consume_window)
         while self._consume_times and now - self._consume_times[0] > window:
             self._consume_times.popleft()
-        return len(self._consume_times)
+        if not session_id:
+            return len(self._consume_times)
+        bucket = self._consume_by_session.get(session_id)
+        if not bucket:
+            return 0
+        while bucket and now - bucket[0] > window:
+            bucket.popleft()
+        return len(bucket)
 
     def __len__(self) -> int:
         return len(self._tokens)
